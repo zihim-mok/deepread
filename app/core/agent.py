@@ -17,10 +17,15 @@ from app.db.connection import get_materials_conn, get_memory_conn
 from app.llm import chat, get_provider_config
 
 SYSTEM_PROMPT = (
-    "你是 deepread 平台的投研助手。只能依据用户消息中给定的结构化数据回答，"
-    "不得编造任何数字或事实；数据里没有的信息直接说数据里没有。"
-    "涉及具体数值时必须与数据一致；引用来源用 [m1] 这样的材料编号标注，"
-    "数据里带页码的一并带上页码。用与用户提问相同的语言回答，简洁分点。"
+    "你是 deepread 平台的投研助手。回答只允许依据用户消息中给定的结构化数据"
+    "与证据页文本，不得编造任何数字或事实。\n"
+    "规则：\n"
+    "1. 每个具体数值/事实必须标注来源：[m_xxx]（材料编号），数据带页码的写"
+    " [m_xxx 第N页]。引用只能来自给定数据里出现的编号与页码，禁止编造引用。\n"
+    "2. 数据里没有的信息直接说「数据里没有」，不要推测。\n"
+    "3. 如果给定的证据不足以回答问题，明确回答「库内材料不足以回答这个问题」，"
+    "并说明缺什么。\n"
+    "4. 涉及具体数值时必须与数据一致。用与用户提问相同的语言回答，简洁分点。"
 )
 
 _MAX_HISTORY = 20  # 回放给模型的历史消息条数上限
@@ -75,13 +80,17 @@ def _gather_context(code: str, question: str = "") -> tuple[dict, dict]:
             " WHERE material_id IN (SELECT id FROM materials"
             " WHERE doc_id IN (SELECT id FROM documents WHERE code = ?))", (code,)).fetchone())
         mats = {r["id"]: dict(r) for r in conn.execute(
-            "SELECT m.id, d.title, d.source, d.pub_date FROM materials m"
+            "SELECT m.id, d.id AS doc_id, d.title, d.source, d.pub_date FROM materials m"
             " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?", (code,))}
         extractions = [dict(r) for r in conn.execute(
             "SELECT e.material_id, e.field, e.value, e.page FROM extraction_records e"
             " JOIN materials m ON m.id = e.material_id"
             " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?"
             " ORDER BY e.material_id, e.rowid", (code,))]
+        facts = [dict(r) for r in conn.execute(
+            "SELECT f.metric, f.value_raw, f.unit, f.period, f.page, f.status,"
+            " f.source_material, f.caliber_zh FROM financial_facts f"
+            " WHERE f.code = ? ORDER BY f.metric, f.period", (code,))]
         docs = [dict(r) for r in conn.execute(
             "SELECT m.id, d.title, d.source, d.pub_date, d.pages FROM materials m"
             " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?", (code,))]
@@ -102,12 +111,24 @@ def _gather_context(code: str, question: str = "") -> tuple[dict, dict]:
         "extraction_note": (
             f"抽取记录共 {len(extractions)} 条，已按问题相关性筛选出 {len(filtered)} 条"
             if len(extractions) > len(filtered) else ""),
+        "financial_facts": facts,
         "promises": promises,
         "tone_timeline": tone,
         "flagged_evasion": evasion,
         "archive_facts": [dict(r) for r in memory.get_valid_facts(code)],
-        "credit_history": [dict(r) for r in memory.get_credit_history(code)],
+        "performance_history": [dict(r) for r in memory.get_credit_history(code)],
     }
+    # Epic D：问题相关页证据注入（FTS 检索全文底座，模型引用页码的底料）
+    from app.pipeline import extract as extract_pipeline
+    try:
+        evidence = extract_pipeline.search_pages(question, code, limit=6)
+        context["evidence_pages"] = [
+            {"material_id": e["material_id"], "doc_id": e["doc_id"],
+             "title": e["title"], "pub_date": e["pub_date"],
+             "page": e["page"], "snippet": e["snippet"]}
+            for e in evidence if e.get("material_id")]
+    except Exception:
+        context["evidence_pages"] = []
     return context, mats
 
 
@@ -116,10 +137,38 @@ def _material_titles(ids: set, mats: dict) -> list[dict]:
             for i in sorted(ids) if i in mats]
 
 
-def _parse_refs(text: str) -> set:
-    # 模型会把多个引用写进同一对括号（[m_x，第1页；m_y，第2页]），
-    # 不能按闭合括号解析，直接匹配 m_ 前缀的材料 id。
-    return set(re.findall(r"\bm_[A-Za-z0-9_]+", text or ""))
+def _parse_refs(text: str) -> list[dict]:
+    """解析回答里的引用，返回 [{material_id, page}]。
+
+    模型会把多个引用写进同一对括号（[m_x，第1页；m_y，第2页]），
+    不能按闭合括号解析，直接匹配 m_ 前缀的材料 id，可选携带页码。
+    同一材料多个页码都保留（引用页列表），page 为 None 表示未带页码。
+    """
+    out: dict[str, dict] = {}
+    for m in re.finditer(r"\b(m_[A-Za-z0-9_]+)(?:[^m\]]{0,12}?第?\s*(\d{1,4})\s*页)?",
+                         text or ""):
+        mid, page = m.group(1), m.group(2)
+        entry = out.setdefault(mid, {"material_id": mid, "pages": set()})
+        if page and int(page) > 0:
+            entry["pages"].add(int(page))
+    result = []
+    for mid, e in out.items():
+        result.append({"material_id": mid,
+                       "pages": sorted(e["pages"]) if e["pages"] else None})
+    return result
+
+
+def _citations(refs: list[dict], mats: dict) -> list[dict]:
+    """把引用解析成前端可展示/可跳转的 citations（白名单：只收库内材料）。"""
+    out = []
+    for r in refs:
+        m = mats.get(r["material_id"])
+        if m is None:
+            continue  # 引用了库外编号 → 白名单过滤，不给它背书
+        out.append({"material_id": r["material_id"], "doc_id": m.get("doc_id"),
+                    "title": m["title"], "pub_date": m["pub_date"],
+                    "source": m["source"], "pages": r["pages"]})
+    return out
 
 
 def _rule_answer(question: str, context: dict, mats: dict) -> tuple[str, list[dict]]:
@@ -150,12 +199,12 @@ def _rule_answer(question: str, context: dict, mats: dict) -> tuple[str, list[di
             lines.append("数据里没有标记为疑似回避的问答。")
         return "\n".join(lines), _material_titles(used, mats)
 
-    if any(k in q for k in ("信用", "可信", "说到做到")):
-        h = context["credit_history"]
+    if any(k in q for k in ("履约", "信用", "可信", "说到做到")):
+        h = context["performance_history"]
         for c in h:
-            lines.append(f"{c['as_of']}：{c['score']:.0f} 分 —— {c['reason']}")
+            lines.append(f"{c['as_of']}：履约率 {c['score']:.0f}% —— {c['reason']}")
         if not lines:
-            lines.append("还没有信用分记录。")
+            lines.append("还没有履约表现记录（无可判定承诺时不给数，不编造）。")
         return "\n".join(lines), []
 
     if any(k in q for k in ("语气", "乐观", "悲观")):
@@ -176,9 +225,9 @@ def _rule_answer(question: str, context: dict, mats: dict) -> tuple[str, list[di
     c = context["counts"]
     lines.append(f"覆盖材料 {c['materials']} 份，承诺 {c['promises']} 条，"
                  f"疑似回避 {len(context['flagged_evasion'])} 条。")
-    ch = context["credit_history"]
-    if ch:
-        lines.append(f"最新信用分 {ch[-1]['score']:.0f}（{ch[-1]['as_of']}，{ch[-1]['reason']}）。")
+    ph = context["performance_history"]
+    if ph:
+        lines.append(f"最新履约率 {ph[-1]['score']:.0f}%（{ph[-1]['as_of']}，{ph[-1]['reason']}）。")
     return "\n".join(lines), _material_titles(set(mats.keys()), mats)
 
 
@@ -255,11 +304,22 @@ def chat_answer(code: str, question: str, session_id: int | None = None) -> dict
         meta["note"] = "未配置 LLM_API_KEY，当前为规则模式"
 
     refs = _parse_refs(answer)
-    # 只展示回答实际引用的材料，不再把全部材料当依据（噪声）
-    sources = _material_titles(refs, mats) if refs else []
+    citations = _citations(refs, mats)
+    # Epic D 溯源守门：回答含具体数值但没有一条库内引用 → 显式标注未溯源，
+    # 不删除内容（保留诚实可见），由前端以警示样式呈现。
+    has_numbers = bool(re.search(r"\d[\d,.]*", answer))
+    if has_numbers and not citations:
+        answer = "⚠️ 以下回答未能溯源到库内材料，请勿直接采信：\n\n" + answer
+        meta["unverified"] = True
+    # 库内证据为空且模型没有明确拒答 → 附提示
+    if not context["evidence_pages"] and not context["extraction_records"] \
+            and "不足以" not in answer and "数据里没有" not in answer \
+            and meta["mode"] == "llm":
+        answer += "\n\n（提示：库内暂无与该问题相关的页级证据，以上回答仅基于结构化汇总。）"
     _save_message(session_id, "assistant", answer, meta["tokens"])
 
-    return {"session_id": session_id, "answer": answer, "sources": sources, "meta": meta}
+    return {"session_id": session_id, "answer": answer,
+            "citations": citations, "meta": meta}
 
 
 def get_history(code: str) -> dict:

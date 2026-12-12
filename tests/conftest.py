@@ -21,8 +21,22 @@ import pytest  # noqa: E402
 
 @pytest.fixture()
 def client():
-    """已建空 schema 的 FastAPI TestClient。"""
+    """已建空 schema 的 FastAPI TestClient（未认证，用于门禁测试）。"""
     from fastapi.testclient import TestClient
     from app.main import app
 
     return TestClient(app)
+
+
+@pytest.fixture()
+def auth_client():
+    """带登录 token 的 TestClient（用户名口令来自 conftest 环境变量）。"""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    c = TestClient(app)
+    r = c.post("/api/auth/login",
+               json={"user": os.environ["AUTH_USER"], "password": os.environ["AUTH_PASS"]})
+    assert r.status_code == 200
+    c.headers.update({"Authorization": f"Bearer {r.json()['token']}"})
+    return c

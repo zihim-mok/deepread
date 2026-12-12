@@ -30,6 +30,34 @@ _apply_schema(get_materials_conn(), "materials_schema.sql")
 _apply_schema(sqlite3.connect(MEMORY_DB), "memory_schema.sql")
 
 
+def _migrate_fts_tokenizer() -> None:
+    """FTS5 tokenizer 迁移：旧 unicode61 对中文整句是单 token，检索不可用；
+    trigram 支持中文子串。检测到旧表则重建（document_pages 正文表不受影响，
+    空索引由下一次深读 store_pages 双写回填）。"""
+    conn = get_materials_conn()
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'document_pages_fts'"
+        ).fetchone()
+        if row and "trigram" not in (row["sql"] or ""):
+            conn.execute("DROP TABLE IF EXISTS document_pages_fts")
+            conn.execute(
+                "CREATE VIRTUAL TABLE document_pages_fts USING fts5("
+                "doc_id UNINDEXED, page UNINDEXED, text, tokenize='trigram')")
+            # 尽力回填：document_pages 已有正文则重建索引
+            n = conn.execute("SELECT COUNT(*) AS n FROM document_pages").fetchone()["n"]
+            if n:
+                conn.execute(
+                    "INSERT INTO document_pages_fts (doc_id, page, text)"
+                    " SELECT doc_id, page, text FROM document_pages WHERE text != ''")
+            conn.commit()
+    finally:
+        conn.close()
+
+
+_migrate_fts_tokenizer()
+
+
 class AuthBody(BaseModel):
     user: str
     password: str = ""
@@ -139,12 +167,22 @@ def list_companies():
                 "SELECT COUNT(*) AS n FROM documents WHERE code = ?", (code,)
             ).fetchone()["n"]
             prom = conn.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN status IN"
-                " ('fulfilled','partial') THEN 1 ELSE 0 END),0) AS done"
+                "SELECT COUNT(*) AS n,"
+                " COALESCE(SUM(CASE WHEN status='fulfilled' THEN 1 ELSE 0 END),0) AS ful,"
+                " COALESCE(SUM(CASE WHEN status='partial' THEN 1 ELSE 0 END),0) AS part,"
+                " COALESCE(SUM(CASE WHEN status='unfulfilled' THEN 1 ELSE 0 END),0) AS unf"
                 " FROM promises WHERE code = ?", (code,)).fetchone()
             row["promises_count"] = prom["n"]
+            # Epic C 履约率口径：（已兑现 + 0.5×部分兑现）/ 可判定数 ×100，
+            # 无可判定承诺时不给数（不编造）。
+            judged = prom["ful"] + prom["part"] + prom["unf"]
             row["fulfilled_rate"] = (
-                round(prom["done"] * 100 / prom["n"]) if prom["n"] else None)
+                round((prom["ful"] + 0.5 * prom["part"]) * 100 / judged)
+                if judged else None)
+            row["promise_broken"] = conn.execute(
+                "SELECT COUNT(*) AS n FROM promise_events pe"
+                " JOIN promises p ON p.id = pe.promise_id"
+                " WHERE p.code = ? AND pe.event_type = 'broken'", (code,)).fetchone()["n"]
             tone = conn.execute(
                 "SELECT tone_score FROM tone_points WHERE code = ?"
                 " ORDER BY date DESC LIMIT 1", (code,)).fetchone()
@@ -216,7 +254,10 @@ def company_overview(code: str):
         facts = memory.get_valid_facts(code)
         return {
             "company": dict(comp),
-            "credit_score": hist[-1]["score"] if hist else None,
+            # Epic C：credit_history 存履约率快照（口径见记录 reason），非信用评级
+            "performance": hist[-1]["score"] if hist else None,
+            "performance_note": hist[-1]["reason"] if hist else None,
+            "credit_score": hist[-1]["score"] if hist else None,  # 兼容旧前端键
             "credit_history": [dict(r) for r in hist],
             "archive_facts": [dict(r) for r in facts],
             "counts": counts,
@@ -310,6 +351,119 @@ def material_detail(material_id: str):
         conn.close()
 
 
+@app.get("/api/doc/{doc_id}/page/{page_no}")
+def doc_page(doc_id: str, page_no: int):
+    """Epic A：单页原文文本（阅读器侧栏对照）。"""
+    conn = get_materials_conn()
+    try:
+        row = conn.execute(
+            "SELECT page, text, chars FROM document_pages"
+            " WHERE doc_id = ? AND page = ?", (doc_id, page_no)).fetchone()
+        total = conn.execute(
+            "SELECT COALESCE(MAX(page),0) AS n FROM document_pages WHERE doc_id = ?",
+            (doc_id,)).fetchone()["n"]
+    finally:
+        conn.close()
+    if row is None:
+        raise HTTPException(404, "page not found")
+    return {"doc_id": doc_id, "page": row["page"], "text": row["text"],
+            "chars": row["chars"], "total_pages": total}
+
+
+@app.get("/api/doc/{doc_id}/pdf")
+def doc_pdf(doc_id: str):
+    """Epic A：PDF 原文流（前端阅读器内嵌）。只允许项目 downloads/ 下的文件。"""
+    conn = get_materials_conn()
+    try:
+        row = conn.execute(
+            "SELECT title, pdf_path FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None or not row["pdf_path"]:
+        raise HTTPException(404, "pdf not available")
+    path = pathlib.Path(row["pdf_path"])
+    allowed_root = (pathlib.Path(__file__).resolve().parents[1] / "downloads").resolve()
+    try:
+        path.resolve().relative_to(allowed_root)
+    except ValueError:
+        raise HTTPException(403, "pdf path not allowed")
+    if not path.exists():
+        raise HTTPException(404, "pdf file missing on disk")
+    return FileResponse(str(path), media_type="application/pdf",
+                        filename=f"{row['title'][:40]}.pdf")
+
+
+@app.get("/api/doc/{doc_id}/search")
+def doc_search(doc_id: str, q: str):
+    """Epic A：单文档内 FTS 全文检索（带 snippet，页级定位）。"""
+    from app.pipeline import extract as extract_pipeline
+    conn = get_materials_conn()
+    try:
+        code = conn.execute(
+            "SELECT code FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    finally:
+        conn.close()
+    if code is None:
+        raise HTTPException(404, "doc not found")
+    hits = extract_pipeline.search_pages(q, code["code"], limit=12)
+    return [h for h in hits if h["doc_id"] == doc_id]
+
+
+@app.get("/api/company/{code}/pages/search")
+def company_pages_search(code: str, q: str):
+    """Epic A：公司范围内逐页全文检索（FTS5）。"""
+    _check_company(code)
+    from app.pipeline import extract as extract_pipeline
+    return extract_pipeline.search_pages(q, code, limit=15)
+
+
+@app.get("/api/metrics")
+def list_metrics():
+    """Epic B：指标口径定义（Dashboard 计算规则提示的数据源）。"""
+    from app.pipeline import extract as extract_pipeline
+    extract_pipeline.seed_metric_definitions()
+    conn = get_materials_conn()
+    try:
+        return _rows(conn, "SELECT * FROM metric_definitions ORDER BY metric")
+    finally:
+        conn.close()
+
+
+@app.get("/api/company/{code}/facts")
+def company_facts(code: str):
+    """Epic B：财务事实（每条带原文值/口径/报告期/来源/审计状态）。
+
+    只返回审计状态非 mismatch 的？不——如实全返回，status 由前端标注。
+    """
+    _check_company(code)
+    conn = get_materials_conn()
+    try:
+        return _rows(conn, """
+            SELECT f.*, d.title AS source_title, d.pub_date AS source_pub_date
+            FROM financial_facts f
+            LEFT JOIN materials m ON m.id = f.source_material
+            LEFT JOIN documents d ON d.id = m.doc_id
+            WHERE f.code = ?
+            ORDER BY f.metric, f.period, f.collected_at""", (code,))
+    finally:
+        conn.close()
+
+
+@app.get("/api/company/{code}/promise_events")
+def company_promise_events(code: str):
+    """Epic C：承诺事件时间线（made/verified/broken/expired_unjudged）。"""
+    _check_company(code)
+    conn = get_materials_conn()
+    try:
+        return _rows(conn, """
+            SELECT pe.*, p.content_zh, p.category, p.due_date, p.status
+            FROM promise_events pe JOIN promises p ON p.id = pe.promise_id
+            WHERE p.code = ?
+            ORDER BY pe.event_date DESC, pe.id DESC""", (code,))
+    finally:
+        conn.close()
+
+
 @app.post("/api/material/{material_id}/process")
 def process_material(material_id: str, force: bool = False):
     """深读单份材料：下载 PDF → 智能选页 → DeepSeek 抽取 → 落库。
@@ -366,6 +520,11 @@ def verify_promises(code: str):
     from app.pipeline import extract as extract_pipeline
 
     result = extract_pipeline.verify_promises(code)
+    # Epic C：手动核验顺带做到期扫描（expired_unjudged 事件化）
+    try:
+        result["expired"] = extract_pipeline.expire_pending_promises(code)
+    except Exception:
+        pass
     if result.get("verified", 0) == 0 and result.get("reason"):
         raise HTTPException(422, result["reason"])
     return result

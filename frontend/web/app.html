@@ -196,6 +196,31 @@
     padding: 0.55rem; font-size: 0.9rem; font-weight: 600; cursor: pointer; }
   .login-card .err { color: var(--bad); font-size: 0.75rem; margin-top: 0.5rem; min-height: 1rem; }
   .login-card .note { color: var(--muted); font-size: 0.72rem; margin-top: 0.7rem; line-height: 1.5; }
+
+  /* ---- Epic A 原文阅读器 ---- */
+  .reader-mask { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 90; }
+  .reader-panel { position: fixed; inset: 3% 2%; background: var(--card); border: 1px solid var(--line2);
+    border-radius: 6px; z-index: 91; display: flex; flex-direction: column; overflow: hidden; }
+  .reader-bar { display: flex; gap: 0.6rem; align-items: center; padding: 0.5rem 0.8rem;
+    border-bottom: 1px solid var(--line); font-size: 0.85rem; }
+  .reader-bar input { flex: 1; max-width: 22rem; border: 1px solid var(--line); border-radius: 4px;
+    padding: 0.3rem 0.55rem; font-size: 0.8rem; background: var(--bg); color: var(--text); }
+  .reader-body { flex: 1; display: flex; min-height: 0; }
+  .reader-body iframe { flex: 1; border: none; }
+  .reader-side { width: 30%; min-width: 18rem; border-left: 1px solid var(--line); overflow-y: auto;
+    padding: 0.8rem; font-size: 0.78rem; line-height: 1.7; white-space: pre-wrap; background: var(--bg); }
+  /* ---- Epic C 承诺事件时间线 ---- */
+  .evt { display: flex; gap: 0.6rem; align-items: baseline; padding: 0.28rem 0;
+    border-bottom: 1px dashed var(--line); font-size: 0.8rem; }
+  .evt:last-child { border-bottom: none; }
+  .evt-date { color: var(--muted); font-size: 0.72rem; }
+  .evt-body { color: var(--text); min-width: 0; }
+  .tag.ev-made { background: var(--card); color: var(--muted); }
+  .tag.ev-verified { background: var(--ok); color: #0b0f0c; }
+  .tag.ev-broken { background: var(--bad); color: #fff; }
+  .tag.ev-expired_unjudged { background: var(--warn); color: #171207; }
+  /* ---- Epic B 财务事实警示 ---- */
+  .fact-mismatch { color: var(--bad); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -234,29 +259,32 @@ const I18N = {
     subtitle: "业绩会与年报深读平台",
     demo: "当前为演示播种数据（占位），真实数据由抓取 + 抽取管道写入后自动替换",
     kCompanies: "覆盖公司", kMaterialsAll: "材料总量", kPromisesAll: "承诺总量",
-    kAvgFul: "平均兑现率", kAvgAudit: "平均核实率", kTokensAll: "token 总耗",
-    tableTitle: "公司档案总表", rankTitle: "信用分排名",
+    kAvgFul: "平均履约率", kAvgAudit: "平均核实率", kTokensAll: "token 总耗",
+    tableTitle: "公司档案总表", rankTitle: "履约表现排名",
     searchPh: "搜索名称 / 代码 / 行业…",
-    thCode: "代码", thName: "名称", thSector: "行业", thCredit: "信用分",
+    thCode: "代码", thName: "名称", thSector: "行业", thCredit: "履约率",
     thLatestTone: "最近语气", thAuditRate: "核实率", thLastProc: "最近处理",
     researchPh: "输入股票名称或代码，回车开始研究，例如 潍柴动力 / 000338",
     researchBtn: "开始研究", coveredTitle: "已覆盖公司",
     logOk: "✓", logBad: "✗", logEnter: "进入档案页…",
     pickCompany: "选择一家公司，查看档案与体检单；右侧可对话追问",
-    credit: "信用分",
+    credit: "履约率",
     back: "← 返回公司列表",
     noScore: "暂无", loading: "加载中…",
     secOverview: "档案总览",
-    secTone: "语气时序", secCredit: "信用分历史",
+    secTone: "语气时序", secCredit: "履约表现（非信用评级）",
     secPromises: "承诺兑现台账",
+    secEvents: "承诺事件时间线",
     secEvasion: "疑似回避的问答",
     secAudit: "审计核验总览",
     secMaterials: "材料库",
-    kMaterials: "材料", kPromises: "承诺", kFulfilled: "兑现率", kEvasion: "疑似回避",
+    secFacts: "财务事实（带口径与来源）",
+    kMaterials: "材料", kPromises: "承诺", kFulfilled: "履约率", kEvasion: "疑似回避",
     kConfirmed: "引用核实率", kTokens: "token 消耗",
     thPromise: "承诺内容", thCategory: "类别", thPub: "发布", thDue: "期限", thStatus: "状态",
     thDate: "日期", thSimilarity: "相似度", thTitle: "材料", thSource: "来源",
     thPubDate: "发布日期", thPages: "页数", thTokens: "token", thStatus2: "状态",
+    thMetric: "指标", thValue: "数值（原文）", thPeriod: "报告期", thSourceMat: "来源材料",
     processBtn: "深读", processing: "处理中…",
     st_done: "已深读", st_pending: "待深读", st_failed: "失败",
     unitPage: "页", loadErr: "加载失败，请重试",
@@ -264,10 +292,11 @@ const I18N = {
     coverageTip: "智能选页：深读页数/总页数（预算装不下时按目标类别选页）", coverageFull: "全读", readAll: "全读",
     analyzeAll: "一键分析全部", analyzingAll: "批量深读中…（几分钟）",
     verifyBtn: "核验承诺", verifying: "核验中…",
-    citation: "原文引用（逐字）", page: "页", verdict: "核验结论", history: "信用分历史",
+    citation: "原文引用（逐字）", page: "页", verdict: "核验结论", history: "履约率历史",
     archive: "档案事实（L2 当前有效版本）", extraction: "抽取记录",
     confirmed: "已核实", mismatch: "不符", not_found: "未找到",
     fulfilled: "已兑现", partial: "部分兑现", unfulfilled: "未兑现", pending: "待验证",
+    ev_made: "做出承诺", ev_verified: "核验更新", ev_broken: "再度违背", ev_expired_unjudged: "到期未判定",
     src_periodic_report: "定期报告", src_broker_report: "券商研报", src_earnings_call: "业绩会纪要",
     cat_capacity: "产能", cat_revenue: "营收", cat_overseas: "海外", cat_other: "其他",
     clickToExpand: "点击行展开引用",
@@ -276,15 +305,19 @@ const I18N = {
     chatPlaceholder: "例如：有哪些承诺还没兑现？",
     chatSend: "发送", chatPending: "思考中…", chatSources: "依据",
     mode_llm: "模型", mode_rule: "规则",
-    chips: ["有哪些承诺还没兑现？", "管理层信用分怎么来的？", "哪些问答疑似回避？"],
+    chips: ["有哪些承诺还没兑现？", "管理层履约表现怎么来的？", "哪些问答疑似回避？"],
     qaQ: "问题", qaA: "回答",
     chRating: "券商评级分布", chPromise: "承诺状态构成", chTarget: "目标价轨迹（虚线=现价）", chTokens: "单份材料 token 消耗",
     chMetrics: "关键财务指标趋势（随报告期）",
     bull: "看多", neutral: "中性", bear: "看空", other: "其他",
     net_profit: "归母净利", revenue: "营收", total_assets: "总资产", roe: "ROE",
-    tipFul: "兑现率 = (已兑现 + 部分兑现) / 承诺总数。状态由后续定期报告跨期核验得出；文本判不了的如实保留待验证状态，不计入分子。",
+    tipFul: "履约率 =（已兑现 + 0.5×部分兑现）/ 可判定承诺数 ×100。状态由后续定期报告跨期核验得出；无可判定承诺时不给数（不编造）。这是履约表现，不是信用评级。",
     tipAudit: "核实率 = 抽取记录中能在所引页原文核对到的比例（confirmed / (confirmed + mismatch)）。逐条把抽取值与引用页文本比对，纯代码判定不花 token；值为空或无页码的记录单列展示，不进分母。",
-    tipCredit: "信用分 = 基础分 50 + 已兑现×12 + 部分兑现×6 − 未兑现×15，上限 100。承诺全部待验证时不记分（不编造），每次核验后更新。",
+    tipCredit: "履约表现（非信用评级）：履约率 =（已兑现 + 0.5×部分兑现）/ 可判定数 ×100，与承诺事件（兑现/部分/未兑现/再度违背）联动，每次核验后更新。平台不做信用评级，只呈现台账事实。",
+    tipFacts: "财务事实来自定期报告抽取，每条带原文值、口径、报告期、来源材料与页码；审计状态标注该值是否能在引用页原文核对到。不符（mismatch）的值以警示色展示，不隐藏。",
+    tipEvents: "承诺事件时间线：做出承诺（入库）→ 核验更新（跨期报告判定）→ 再度违背（已兑现后又判未兑现）→ 到期未判定（期限已过但暂无报告依据，不下结论）。",
+    readerTitle: "原文阅读器", readerSearch: "全文检索…", readerOpen: "原文",
+    unverified: "未溯源", statusTip: "审计状态：已核实=能在引用页原文核对到；不符=核对不到；未找到=无页码或空值。",
     tipTone: "语气分 = DeepSeek 按材料全文判定的管理层乐观度，-100 极度谨慎 ~ +100 极度乐观。总表取最近一份已读材料。",
     tipEvasion: "疑似回避 = 问答中回答与问题语义相似度过低（答非所问）的条数。数据来自业绩会纪要管道（建设中），当前为 0 是真实地没有数据。",
     tipCoverage: "覆盖度 = 智能选页深读的页数 / 总页数。字符预算装得下就全读；装不下按六类目标（评级/目标价/盈利预测/投资逻辑/估值/风险）覆盖优先选页；扫描件如实标失败。",
@@ -301,29 +334,32 @@ const I18N = {
     subtitle: "業績會與年報深讀平台",
     demo: "目前為演示播種資料（佔位），真實資料由抓取 + 抽取管道寫入後自動替換",
     kCompanies: "覆蓋公司", kMaterialsAll: "材料總量", kPromisesAll: "承諾總量",
-    kAvgFul: "平均兌現率", kAvgAudit: "平均核實率", kTokensAll: "token 總耗",
-    tableTitle: "公司檔案總表", rankTitle: "信用分排名",
+    kAvgFul: "平均履約率", kAvgAudit: "平均核實率", kTokensAll: "token 總耗",
+    tableTitle: "公司檔案總表", rankTitle: "履約表現排名",
     searchPh: "搜尋名稱 / 代碼 / 行業…",
-    thCode: "代碼", thName: "名稱", thSector: "行業", thCredit: "信用分",
+    thCode: "代碼", thName: "名稱", thSector: "行業", thCredit: "履約率",
     thLatestTone: "最近語氣", thAuditRate: "核實率", thLastProc: "最近處理",
     researchPh: "輸入股票名稱或代碼，按 Enter 開始研究，例如 濰柴動力 / 000338",
     researchBtn: "開始研究", coveredTitle: "已覆蓋公司",
     logOk: "✓", logBad: "✗", logEnter: "進入檔案頁…",
     pickCompany: "選擇一家公司，查看檔案與體檢單；右側可對話追問",
-    credit: "信用分",
+    credit: "履約率",
     back: "← 返回公司列表",
     noScore: "暫無", loading: "載入中…",
     secOverview: "檔案總覽",
-    secTone: "語氣時序", secCredit: "信用分歷史",
+    secTone: "語氣時序", secCredit: "履約表現（非信用評級）",
     secPromises: "承諾兌現台帳",
+    secEvents: "承諾事件時間線",
     secEvasion: "疑似迴避的問答",
     secAudit: "審計核驗總覽",
     secMaterials: "材料庫",
-    kMaterials: "材料", kPromises: "承諾", kFulfilled: "兌現率", kEvasion: "疑似迴避",
+    secFacts: "財務事實（帶口徑與來源）",
+    kMaterials: "材料", kPromises: "承諾", kFulfilled: "履約率", kEvasion: "疑似迴避",
     kConfirmed: "引用核實率", kTokens: "token 消耗",
     thPromise: "承諾內容", thCategory: "類別", thPub: "發布", thDue: "期限", thStatus: "狀態",
     thDate: "日期", thSimilarity: "相似度", thTitle: "材料", thSource: "來源",
     thPubDate: "發布日期", thPages: "頁數", thTokens: "token", thStatus2: "狀態",
+    thMetric: "指標", thValue: "數值（原文）", thPeriod: "報告期", thSourceMat: "來源材料",
     processBtn: "深讀", processing: "處理中…",
     st_done: "已深讀", st_pending: "待深讀", st_failed: "失敗",
     unitPage: "頁", loadErr: "載入失敗，請重試",
@@ -331,10 +367,11 @@ const I18N = {
     coverageTip: "智能選頁：深讀頁數/總頁數（預算裝不下時按目標類別選頁）", coverageFull: "全讀", readAll: "全讀",
     analyzeAll: "一鍵分析全部", analyzingAll: "批量深讀中…（幾分鐘）",
     verifyBtn: "核驗承諾", verifying: "核驗中…",
-    citation: "原文引用（逐字）", page: "頁", verdict: "核驗結論", history: "信用分歷史",
+    citation: "原文引用（逐字）", page: "頁", verdict: "核驗結論", history: "履約率歷史",
     archive: "檔案事實（L2 目前有效版本）", extraction: "抽取紀錄",
     confirmed: "已核實", mismatch: "不符", not_found: "未找到",
     fulfilled: "已兌現", partial: "部分兌現", unfulfilled: "未兌現", pending: "待驗證",
+    ev_made: "做出承諾", ev_verified: "核驗更新", ev_broken: "再度違背", ev_expired_unjudged: "到期未判定",
     src_periodic_report: "定期報告", src_broker_report: "券商研報", src_earnings_call: "業績會紀要",
     cat_capacity: "產能", cat_revenue: "營收", cat_overseas: "海外", cat_other: "其他",
     clickToExpand: "點擊行展開引用",
@@ -343,15 +380,19 @@ const I18N = {
     chatPlaceholder: "例如：有哪些承諾還沒兌現？",
     chatSend: "發送", chatPending: "思考中…", chatSources: "依據",
     mode_llm: "模型", mode_rule: "規則",
-    chips: ["有哪些承諾還沒兌現？", "管理層信用分怎麼來的？", "哪些問答疑似迴避？"],
+    chips: ["有哪些承諾還沒兌現？", "管理層履約表現怎麼來的？", "哪些問答疑似迴避？"],
     qaQ: "問題", qaA: "回答",
     chRating: "券商評級分佈", chPromise: "承諾狀態構成", chTarget: "目標價軌跡（虛線=現價）", chTokens: "單份材料 token 消耗",
     chMetrics: "關鍵財務指標趨勢（隨報告期）",
     bull: "看多", neutral: "中性", bear: "看空", other: "其他",
     net_profit: "歸母淨利", revenue: "營收", total_assets: "總資產", roe: "ROE",
-    tipFul: "兌現率 = (已兌現 + 部分兌現) / 承諾總數。狀態由後續定期報告跨期核驗得出；文本判不了的如實保留待驗證狀態，不計入分子。",
+    tipFul: "履約率 =（已兌現 + 0.5×部分兌現）/ 可判定承諾數 ×100。狀態由後續定期報告跨期核驗得出；無可判定承諾時不給數（不編造）。這是履約表現，不是信用評級。",
     tipAudit: "核實率 = 抽取紀錄中能在所引頁原文核對到的比例（confirmed / (confirmed + mismatch)）。逐條把抽取值與引用頁文本比對，純程式判定不花 token；值為空或無頁碼的紀錄單列展示，不進分母。",
-    tipCredit: "信用分 = 基礎分 50 + 已兌現×12 + 部分兌現×6 − 未兌現×15，上限 100。承諾全部待驗證時不記分（不編造），每次核驗後更新。",
+    tipCredit: "履約表現（非信用評級）：履約率 =（已兌現 + 0.5×部分兌現）/ 可判定數 ×100，與承諾事件（兌現/部分/未兌現/再度違背）聯動，每次核驗後更新。平台不做信用評級，只呈現台帳事實。",
+    tipFacts: "財務事實來自定期報告抽取，每條帶原文值、口徑、報告期、來源材料與頁碼；審計狀態標注該值是否能在引用頁原文核對到。不符（mismatch）的值以警示色展示，不隱藏。",
+    tipEvents: "承諾事件時間線：做出承諾（入庫）→ 核驗更新（跨期報告判定）→ 再度違背（已兌現後又判未兌現）→ 到期未判定（期限已過但暫無報告依據，不下結論）。",
+    readerTitle: "原文閱讀器", readerSearch: "全文檢索…", readerOpen: "原文",
+    unverified: "未溯源", statusTip: "審計狀態：已核實=能在引用頁原文核對到；不符=核對不到；未找到=無頁碼或空值。",
     tipTone: "語氣分 = DeepSeek 按材料全文判定的管理層樂觀度，-100 極度謹慎 ~ +100 極度樂觀。總表取最近一份已讀材料。",
     tipEvasion: "疑似迴避 = 問答中回答與問題語義相似度過低（答非所問）的條數。資料來自業績會紀要管道（建設中），目前為 0 是真實地沒有資料。",
     tipCoverage: "覆蓋度 = 智能選頁深讀的頁數 / 總頁數。字元預算裝得下就全讀；裝不下按六類目標（評級/目標價/盈利預測/投資邏輯/估值/風險）覆蓋優先選頁；掃描件如實標失敗。",
@@ -368,29 +409,32 @@ const I18N = {
     subtitle: "Earnings & Annual Report Deep-Reading Platform",
     demo: "Demo seed data (placeholder). Real data replaces it once the crawl + extraction pipeline is live.",
     kCompanies: "Companies", kMaterialsAll: "Materials", kPromisesAll: "Promises",
-    kAvgFul: "Avg fulfilled", kAvgAudit: "Avg verified", kTokensAll: "Total tokens",
-    tableTitle: "Company archive table", rankTitle: "Credit score ranking",
+    kAvgFul: "Avg fulfillment", kAvgAudit: "Avg verified", kTokensAll: "Total tokens",
+    tableTitle: "Company archive table", rankTitle: "Fulfillment ranking",
     searchPh: "Search name / code / sector…",
-    thCode: "Code", thName: "Name", thSector: "Sector", thCredit: "Credit",
+    thCode: "Code", thName: "Name", thSector: "Sector", thCredit: "Fulfillment",
     thLatestTone: "Latest tone", thAuditRate: "Verified", thLastProc: "Last processed",
     researchPh: "Stock name or code, e.g. CATL / 300750 — Enter to research",
     researchBtn: "Research", coveredTitle: "Covered companies",
     logOk: "✓", logBad: "✗", logEnter: "Opening archive…",
     pickCompany: "Pick a company to view its archive; use the chat panel to drill down",
-    credit: "Credit score",
+    credit: "Fulfillment",
     back: "← Back to companies",
     noScore: "N/A", loading: "Loading…",
     secOverview: "Archive overview",
-    secTone: "Management tone timeline", secCredit: "Credit history",
+    secTone: "Management tone timeline", secCredit: "Fulfillment (not a credit rating)",
     secPromises: "Promise tracking ledger",
+    secEvents: "Promise event timeline",
     secEvasion: "Flagged evasive Q&A",
     secAudit: "Audit verification summary",
     secMaterials: "Material library",
-    kMaterials: "Materials", kPromises: "Promises", kFulfilled: "Fulfilled rate", kEvasion: "Flagged evasive",
+    secFacts: "Financial facts (with caliber & sources)",
+    kMaterials: "Materials", kPromises: "Promises", kFulfilled: "Fulfillment", kEvasion: "Flagged evasive",
     kConfirmed: "Citation verified", kTokens: "Token cost",
     thPromise: "Promise", thCategory: "Category", thPub: "Published", thDue: "Due", thStatus: "Status",
     thDate: "Date", thSimilarity: "Similarity", thTitle: "Material", thSource: "Source",
     thPubDate: "Published", thPages: "Pages", thTokens: "Tokens", thStatus2: "Status",
+    thMetric: "Metric", thValue: "Value (as reported)", thPeriod: "Period", thSourceMat: "Source material",
     processBtn: "Deep-read", processing: "Working…",
     st_done: "Read", st_pending: "Queued", st_failed: "Failed",
     unitPage: "pp.", loadErr: "Failed to load, please retry",
@@ -398,10 +442,11 @@ const I18N = {
     coverageTip: "Smart page selection: pages read / total (budget overflow falls back to category-based selection)", coverageFull: "full", readAll: "full",
     analyzeAll: "Deep-read all", analyzingAll: "Batch reading… (minutes)",
     verifyBtn: "Verify promises", verifying: "Verifying…",
-    citation: "Verbatim citation", page: "p.", verdict: "Verdict", history: "Credit history",
+    citation: "Verbatim citation", page: "p.", verdict: "Verdict", history: "Fulfillment history",
     archive: "Archive facts (L2, current valid versions)", extraction: "Extraction records",
     confirmed: "Confirmed", mismatch: "Mismatch", not_found: "Not found",
     fulfilled: "Fulfilled", partial: "Partial", unfulfilled: "Unfulfilled", pending: "Pending",
+    ev_made: "Made", ev_verified: "Verified", ev_broken: "Broken again", ev_expired_unjudged: "Expired, unjudged",
     src_periodic_report: "Periodic report", src_broker_report: "Broker report", src_earnings_call: "Earnings call",
     cat_capacity: "Capacity", cat_revenue: "Revenue", cat_overseas: "Overseas", cat_other: "Other",
     clickToExpand: "Click a row to expand citation",
@@ -410,15 +455,19 @@ const I18N = {
     chatPlaceholder: "e.g. Which promises are unfulfilled?",
     chatSend: "Send", chatPending: "Thinking…", chatSources: "Sources",
     mode_llm: "LLM", mode_rule: "Rule",
-    chips: ["Which promises are unfulfilled?", "How was the credit score derived?", "Which Q&A look evasive?"],
+    chips: ["Which promises are unfulfilled?", "How is fulfillment derived?", "Which Q&A look evasive?"],
     qaQ: "Question", qaA: "Answer",
     chRating: "Rating distribution", chPromise: "Promise status mix", chTarget: "Target price track (dash = current)", chTokens: "Tokens per material",
     chMetrics: "Key financial metrics over reports",
     bull: "Bullish", neutral: "Neutral", bear: "Bearish", other: "Other",
     net_profit: "Net profit", revenue: "Revenue", total_assets: "Total assets", roe: "ROE",
-    tipFul: "Fulfilled rate = (fulfilled + partial) / total promises. Verdicts come from cross-period verification against later periodic reports; anything the text cannot decide honestly stays pending and is excluded from the numerator.",
+    tipFul: "Fulfillment rate = (fulfilled + 0.5×partial) / decidable promises ×100. Verdicts come from cross-period verification against later periodic reports; when nothing is decidable no number is shown (no fabrication). This is fulfillment tracking, not a credit rating.",
     tipAudit: "Verified rate = share of extraction records that can be matched on their cited page (confirmed / (confirmed + mismatch)). Each value is compared against the cited page text by pure code, no tokens spent; records with null values or no page are listed separately and excluded.",
-    tipCredit: "Credit score = base 50 + fulfilled×12 + partial×6 − unfulfilled×15, capped at 100. No score when every promise is still pending (no fabrication); updated after each verification.",
+    tipCredit: "Fulfillment (not a credit rating): rate = (fulfilled + 0.5×partial) / decidable ×100, driven by promise events (verified / partial / unfulfilled / broken again), updated after each verification. The platform does not issue credit ratings — it only presents ledger facts.",
+    tipFacts: "Financial facts are extracted from periodic reports; each carries the raw value, caliber, reporting period, source material and page. Audit status marks whether the value matches the cited page text; mismatches are shown in warning color, never hidden.",
+    tipEvents: "Promise event timeline: made (ingested) → verified (judged by a later report) → broken again (once-fulfilled, later judged unfulfilled) → expired-unjudged (past due but no textual basis yet — no verdict is invented).",
+    readerTitle: "Document reader", readerSearch: "Full-text search…", readerOpen: "Source",
+    unverified: "Unsourced", statusTip: "Audit status: Confirmed = matched on the cited page; Mismatch = not matched; Not found = no page or null value.",
     tipTone: "Tone score = management optimism rated by DeepSeek over the material text, -100 (extremely cautious) to +100 (extremely optimistic). The table shows the latest read material.",
     tipEvasion: "Flagged evasive = Q&A pairs whose answer is semantically far from the question (non-answers). Data comes from the earnings-call pipeline (under construction); 0 currently means genuinely no data.",
     tipCoverage: "Coverage = pages deep-read / total pages. If the character budget fits, the whole document is read; otherwise pages are chosen to maximize category coverage (rating / target price / forecasts / logic / valuation / risk). Scanned PDFs are honestly marked failed.",
@@ -815,9 +864,9 @@ async function renderDetail(main, useCache) {
     if (!r.ok) throw new Error(`${r.status} ${url}`);
     return r.json();
   };
-  let ov, promises, tone, evasion, materials, extractions, chatHist, failed = null;
+  let ov, promises, tone, evasion, materials, extractions, chatHist, facts, metrics, events, failed = null;
   try {
-    [ov, promises, tone, evasion, materials, extractions, chatHist] = await Promise.all([
+    [ov, promises, tone, evasion, materials, extractions, chatHist, facts, metrics, events] = await Promise.all([
       jget(`/api/company/${code}/overview`),
       jget(`/api/company/${code}/promises`),
       jget(`/api/company/${code}/tone`),
@@ -825,6 +874,9 @@ async function renderDetail(main, useCache) {
       jget(`/api/company/${code}/materials`),
       jget(`/api/company/${code}/extractions`).catch(() => []),
       jget(`/api/company/${code}/chat/history`).catch(() => ({ session_id: null, messages: [] })),
+      jget(`/api/company/${code}/facts`).catch(() => []),
+      jget(`/api/metrics`).catch(() => []),
+      jget(`/api/company/${code}/promise_events`).catch(() => []),
     ]);
   } catch (e) {
     failed = e;
@@ -837,18 +889,17 @@ async function renderDetail(main, useCache) {
         <button class="btn-sm" onclick="current={}; openCompany(state.company)" style="margin-top:0.5rem">${esc(t("retry"))}</button></section>`;
     return;
   }
-  current = { ov, promises, tone, evasion, materials, extractions };
+  current = { ov, promises, tone, evasion, materials, extractions, facts, metrics, events };
   state.sessionId = chatHist.session_id;
-  state.chat = chatHist.messages.map((m) => ({ role: m.role, content: m.content, meta: null, sources: [] }));
+  state.chat = chatHist.messages.map((m) => ({ role: m.role, content: m.content, meta: null, citations: [] }));
   renderDashboard();
   renderChatLog();
 }
 
 function renderDashboard() {
-  const { ov, promises, tone, evasion, materials, extractions } = current;
+  const { ov, promises, tone, evasion, materials, extractions, facts, metrics, events } = current;
   const totalTok = materials.reduce((s, m) => s + (m.tokens || 0), 0);
-  const done = promises.filter((p) => p.status === "fulfilled" || p.status === "partial").length;
-  const fulRate = promises.length ? Math.round((done * 100) / promises.length) + "%" : "—";
+  const score = ov.performance != null ? ov.performance : ov.credit_score;
   const aud = ov.audit;
   const audMatch = aud.confirmed + aud.mismatch;
   const audRate = audMatch ? Math.round((aud.confirmed * 100) / audMatch) + "%" : "—";
@@ -856,14 +907,14 @@ function renderDashboard() {
     <div class="kpis">
       <div class="kpi"><div class="v">${ov.counts.materials}</div><div class="k">${esc(t("kMaterials"))}</div></div>
       <div class="kpi"><div class="v">${ov.counts.promises}</div><div class="k">${esc(t("kPromises"))}</div></div>
-      <div class="kpi"><div class="v small">${fulRate}</div><div class="k">${esc(t("kFulfilled"))}${hint("tipFul")}</div></div>
+      <div class="kpi"><div class="v small">${(ov.fulfilled_rate != null ? ov.fulfilled_rate + "%" : "—")}</div><div class="k">${esc(t("kFulfilled"))}${hint("tipFul")}</div></div>
       <div class="kpi"><div class="v">${ov.evasion_flagged}</div><div class="k">${esc(t("kEvasion"))}${hint("tipEvasion")}</div></div>
       <div class="kpi"><div class="v small">${audRate}</div><div class="k">${esc(t("kConfirmed"))}${hint("tipAudit")}</div></div>
       <div class="kpi"><div class="v small">${totalTok.toLocaleString()}</div><div class="k">${esc(t("kTokens"))}${hint("tipTokens")}</div></div>
     </div>
     <section><h3>${esc(nameOf(ov.company))} <span class="code mono muted">${esc(ov.company.code)}</span>
-        <span class="score ${ov.credit_score != null ? scoreClass(ov.credit_score) : ""}" style="font-size:1.3rem">
-          <span class="lbl">${esc(t("credit"))}${hint("tipCredit")}</span>${ov.credit_score != null ? Math.round(ov.credit_score) : t("noScore")}</span></h3>
+        <span class="score ${score != null ? scoreClass(score) : ""}" style="font-size:1.3rem">
+          <span class="lbl">${esc(t("credit"))}${hint("tipCredit")}</span>${score != null ? Math.round(score) + "%" : t("noScore")}</span></h3>
       <div class="facts">
         ${ov.archive_facts.map((f) => `<li><span class="fk">${esc(f.fact_key)}</span>${esc(f.fact_value)} <span class="muted">← ${esc(f.source_material || "")}</span></li>`).join("") || `<li class="empty">—</li>`}
       </div>
@@ -881,10 +932,12 @@ function renderDashboard() {
       <section class="chartbox"><h3>${esc(t("chTokens"))}</h3>${tokenChart(materials)}</section>
       <section class="chartbox" style="grid-column:1/-1"><h3>${esc(t("chMetrics"))}</h3>${metricChart(extractions || [])}</section>
     </div>
+    <section><h3>${esc(t("secFacts"))}${hint("tipFacts")}</h3>${factsTable(facts || [], metrics || [])}</section>
     <section><h3>${esc(t("secPromises"))}<span class="muted">${esc(t("clickToExpand"))}</span>
       ${promises.some((p) => p.status === "pending")
         ? `<button class="btn-sm" onclick="verifyPromises(this)" style="margin-left:0.6rem">${esc(t("verifyBtn"))}</button>` : ""}
     </h3>${promiseTable(promises)}</section>
+    <section><h3>${esc(t("secEvents"))}${hint("tipEvents")}</h3>${eventsTimeline(events || [])}</section>
     <section><h3>${esc(t("secEvasion"))}</h3>${evasionTable(evasion)}</section>
     <section><h3>${esc(t("secAudit"))}${hint("tipAudit")}
       <button class="btn-sm" onclick="runAudit(this)" style="margin-left:0.6rem">${esc(t("auditBtn"))}</button>
@@ -893,6 +946,41 @@ function renderDashboard() {
       ${materials.some((m) => m.status === "pending")
         ? `<button class="btn-sm" id="analyzeAllBtn" onclick="processAll(this)" style="margin-left:0.6rem">${esc(t("analyzeAll"))}</button>` : ""}
     </h3>${materialTable(materials)}</section>`;
+}
+
+/* ---------- Epic B：财务事实表 ---------- */
+function factsTable(rows, metrics) {
+  if (!rows.length) return `<div class="empty">—</div>`;
+  const def = (k) => (metrics || []).find((m) => m.metric === k) || {};
+  const nameZh = (k) => def(k).name_zh || (t(k) !== k ? t(k) : k);
+  const seen = new Set();
+  const body = rows.map((f) => {
+    const key = f.metric + "|" + f.period + "|" + f.source_material;
+    if (seen.has(key)) return "";  // 同报告期同材料只保留最新一条
+    seen.add(key);
+    const d = def(f.metric);
+    const tip = [d.caliber_zh, d.formula ? "计算：" + d.formula : null]
+      .filter(Boolean).join("；") || f.caliber_zh || "";
+    const st = f.status || "not_found";
+    return `<tr>
+      <td><span title="${esc(tip)}">${esc(nameZh(f.metric))}${tip ? `<span class="hint" tabindex="0">?<span class="hintbox">${esc(tip)}</span></span>` : ""}</span></td>
+      <td class="mono ${st === "mismatch" ? "fact-mismatch" : ""}">${esc(f.value_raw ?? "—")}${f.unit ? `<span class="muted"> ${esc(f.unit)}</span>` : ""}</td>
+      <td>${esc(f.period || "—")}</td>
+      <td class="muted">${esc(f.source_title || f.source_material || "—")}${f.source_pub_date ? ` · ${esc(f.source_pub_date)}` : ""}${f.page ? ` · ${esc(t("page"))} ${f.page}` : ""}</td>
+      <td><span class="tag ${st}" title="${esc(t("statusTip"))}">${esc(t(st))}</span></td></tr>`;
+  }).join("");
+  return `<table><tr><th>${esc(t("thMetric"))}</th><th>${esc(t("thValue"))}</th><th>${esc(t("thPeriod"))}</th><th>${esc(t("thSourceMat"))}</th><th>${esc(t("thStatus2"))}${hint("statusTip")}</th></tr>${body}</table>`;
+}
+
+/* ---------- Epic C：承诺事件时间线 ---------- */
+function eventsTimeline(rows) {
+  if (!rows.length) return `<div class="empty">—</div>`;
+  return rows.slice(0, 40).map((e) => `
+    <div class="evt evt-${e.event_type}">
+      <span class="evt-date mono">${esc(e.event_date)}</span>
+      <span class="tag ev-${e.event_type}">${esc(t("ev_" + e.event_type) || e.event_type)}</span>
+      <span class="evt-body">${esc((e.content_zh || "").slice(0, 40))}${e.note ? ` — ${esc(e.note)}` : ""}</span>
+    </div>`).join("");
 }
 
 /* ---------- 图表 ---------- */
@@ -1067,13 +1155,15 @@ function materialTable(rows) {
         : `${m.pages} <span class="muted" title="${esc(t("coverageFull"))}">${t("readAll")}</span>`)
       : "—";
     const stTag = `<span class="tag ${m.status}">${esc(t("st_" + m.status) || m.status)}</span>`;
+    const readerBtn = m.doc_id && m.status === "done"
+      ? `<button class="btn-sm" onclick="event.stopPropagation(); openReader('${m.doc_id}', 1)">${esc(t("readerOpen"))}</button>` : "";
     return `<tr class="expandable" onclick="toggleMaterial('${m.material_id}', ${i})">
       <td>${esc(m.title)}</td><td>${esc(t("src_" + m.source).startsWith("src_") ? m.source : t("src_" + m.source))}</td>
       <td>${esc(m.pub_date)}</td><td>${pagesCell}</td>
       <td class="mono">${(m.tokens || 0).toLocaleString()}</td>
       <td>${m.status === "pending"
         ? `<button class="btn-sm" onclick="event.stopPropagation(); processMaterial('${m.material_id}', this)">${esc(t("processBtn"))}</button>`
-        : stTag}</td></tr>${detail}`;
+        : stTag + (readerBtn ? " " + readerBtn : "")}</td></tr>${detail}`;
   }).join("");
   return `<table><tr><th>${esc(t("thTitle"))}</th><th>${esc(t("thSource"))}</th><th>${esc(t("thPubDate"))}</th><th>${esc(t("thPages"))}${hint("tipCoverage")}</th><th>${esc(t("thTokens"))}${hint("tipTokens")}</th><th>${esc(t("thStatus2"))}</th></tr>${body}</table>`;
 }
@@ -1147,6 +1237,86 @@ async function toggleMaterial(id, i) {
     if (cell) cell.innerHTML = `<b>${esc(t("extraction"))}</b><ul class="facts" style="margin:0.3rem 0 0">${ext || "—"}</ul>`;
   }
 }
+/* ---------- Epic A：原文阅读器（iframe 原生 viewer + 页文本对照 + FTS 检索） ---------- */
+let readerState = { docId: null, page: 1, total: 0 };
+
+function closeReader() {
+  const el = document.getElementById("readerOverlay");
+  if (el) el.remove();
+  readerState = { docId: null, page: 1, total: 0 };
+}
+
+async function openReader(docId, page) {
+  closeReader();
+  readerState = { docId, page: page || 1, total: 0 };
+  const token = sessionStorage.getItem("deepread_token") || "";
+  const overlay = document.createElement("div");
+  overlay.id = "readerOverlay";
+  overlay.innerHTML = `
+    <div class="reader-mask" onclick="closeReader()"></div>
+    <div class="reader-panel">
+      <div class="reader-bar">
+        <b>${esc(t("readerTitle"))}</b>
+        <span class="mono" id="readerPageInfo"></span>
+        <input id="readerSearchInput" placeholder="${esc(t("readerSearch"))}"
+          onkeydown="if(event.key==='Enter')readerSearch()">
+        <span class="muted" id="readerHits"></span>
+        <button class="btn-sm" onclick="closeReader()">✕</button>
+      </div>
+      <div class="reader-body">
+        <iframe id="readerFrame" title="pdf" src="/api/doc/${docId}/pdf?token=${encodeURIComponent(token)}#page=${page || 1}"></iframe>
+        <div class="reader-side"><div id="readerPageText" class="mono">${esc(t("loading"))}</div></div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  await loadReaderPage(page || 1);
+}
+
+async function loadReaderPage(page) {
+  readerState.page = page;
+  try {
+    const r = await api(`/api/doc/${readerState.docId}/page/${page}`);
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    readerState.total = d.total_pages || 0;
+    const info = document.getElementById("readerPageInfo");
+    if (info) info.textContent = `${d.page} / ${d.total_pages}`;
+    const txt = document.getElementById("readerPageText");
+    if (txt) txt.textContent = d.text || "（本页无文字层）";
+    const frame = document.getElementById("readerFrame");
+    if (frame) frame.src = `/api/doc/${readerState.docId}/pdf?token=${encodeURIComponent(sessionStorage.getItem("deepread_token") || "")}#page=${page}`;
+  } catch (e) {
+    const txt = document.getElementById("readerPageText");
+    if (txt) txt.textContent = "—";
+  }
+}
+
+async function readerSearch() {
+  const input = document.getElementById("readerSearchInput");
+  const q = (input.value || "").trim();
+  const hitsEl = document.getElementById("readerHits");
+  if (!q) return;
+  try {
+    const r = await api(`/api/doc/${readerState.docId}/search?q=${encodeURIComponent(q)}`);
+    const hits = await r.json();
+    if (!hits.length) { if (hitsEl) hitsEl.textContent = "0"; return; }
+    if (hitsEl) hitsEl.textContent = `${hits.length} hits: ` +
+      hits.slice(0, 6).map((h) => `P${h.page}`).join(" ");
+    await loadReaderPage(hits[0].page);
+  } catch (e) { /* 检索失败不打断阅读 */ }
+}
+
+/* ---------- Epic D：引用跳转（citations → 阅读器） ---------- */
+function citeChip(c) {
+  const pages = c.pages && c.pages.length ? c.pages : null;
+  const label = `[${c.material_id}] ${String(c.title || "").slice(0, 22)}` +
+    (pages ? ` P${pages.join("/")}` : "");
+  const jump = pages && c.doc_id
+    ? `openReader('${c.doc_id}', ${pages[0]})` : "void(0)";
+  return `<span class="src-chip" style="cursor:${c.doc_id ? "pointer" : "default"}"
+    onclick="${jump}" title="${esc(c.title || "")}">${esc(label)}</span>`;
+}
+
 function toggleRow(key) {
   state.openRows[key] ? delete state.openRows[key] : state.openRows[key] = true;
   renderDashboard(); renderChatLog();
@@ -1172,10 +1342,13 @@ function renderChatLog() {
   log.innerHTML = state.chat.map((m) => {
     if (m.role === "user") return `<div class="msg user">${esc(m.content)}</div>`;
     const txt = esc(m.content).replace(/\b(m_[A-Za-z0-9_]+)/g, "<b>$1</b>");
+    const warn = m.meta && m.meta.unverified
+      ? `<span class="tag unfulfilled">${esc(t("unverified"))}</span>` : "";
     const meta = m.meta ? `<div class="meta">
         <span class="mode-badge ${m.meta.mode}">${esc(t("mode_" + m.meta.mode))}</span>
         ${m.meta.tokens ? `<span>${m.meta.tokens} tok</span>` : ""}
-        ${(m.sources || []).map((s) => `<span class="src-chip" title="${esc(s.title)}">[${esc(s.id)}] ${esc(s.title)}</span>`).join("")}
+        ${warn}
+        ${(m.citations || []).map(citeChip).join("")}
       </div>` : "";
     return `<div class="msg ai"><div class="txt">${txt}</div>${meta}</div>`;
   }).join("");
@@ -1195,7 +1368,7 @@ async function sendChat(q) {
   state.chatPending = true;
   document.getElementById("chatSendBtn").disabled = true;
   state.chat.push({ role: "user", content: q });
-  state.chat.push({ role: "assistant", content: t("chatPending"), meta: null, sources: [] });
+  state.chat.push({ role: "assistant", content: t("chatPending"), meta: null, citations: [] });
   renderChatLog();
   try {
     const res = await api(`/api/company/${state.company}/chat`, {
@@ -1205,17 +1378,17 @@ async function sendChat(q) {
     const data = await res.json();
     if (!res.ok) {
       state.chat.pop();
-      state.chat.push({ role: "assistant", content: `${t("logBad")} ${data.detail || res.statusText}`, meta: null, sources: [] });
+      state.chat.push({ role: "assistant", content: `${t("logBad")} ${data.detail || res.statusText}`, meta: null, citations: [] });
     } else {
       state.sessionId = data.session_id;
       state.chat.pop();
-      state.chat.push({ role: "assistant", content: data.answer, meta: data.meta, sources: data.sources || [] });
+      state.chat.push({ role: "assistant", content: data.answer, meta: data.meta, citations: data.citations || [] });
       const badge = document.getElementById("chatMode");
       if (badge && data.meta) badge.textContent = ` · ${t("mode_" + data.meta.mode)}`;
     }
   } catch (err) {
     state.chat.pop();
-    state.chat.push({ role: "assistant", content: "Request failed: " + err, meta: null, sources: [] });
+    state.chat.push({ role: "assistant", content: "Request failed: " + err, meta: null, citations: [] });
   }
   state.chatPending = false;
   document.getElementById("chatSendBtn").disabled = false;

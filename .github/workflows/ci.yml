@@ -1,0 +1,26 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest httpx
+      - name: Run regression tests (isolated temp data dir, no paid API calls)
+        env:
+          AUTH_USER: ci_user
+          AUTH_PASS: ci_pass
+          # 不配置 LLM_API_KEY：全流程规则模式/mock，绝不产生费用
+        run: python -m pytest tests/ -v

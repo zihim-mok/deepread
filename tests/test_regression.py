@@ -79,9 +79,11 @@ def test_04_backfill_verify_targets_own_promises(monkeypatch):
     conn = get_materials_conn()
     _apply_schema(conn, "materials_schema.sql")
     try:
-        conn.execute("DELETE FROM documents")
-        conn.execute("DELETE FROM materials")
-        conn.execute("DELETE FROM promises")
+        # 外键引用链：promise_events→promises→materials→documents，按子到父清
+        for t in ("promise_events", "promises", "document_pages", "financial_facts",
+                  "extraction_runs", "extraction_records", "audit_stats",
+                  "tone_points", "materials", "documents"):
+            conn.execute(f"DELETE FROM {t}")
         conn.execute("INSERT OR IGNORE INTO companies VALUES"
                      " ('000338','测试公司','TestCo','测试','Test',NULL)")
         # doc_old（2026-03-01, 承诺来源）与 doc_new（2026-09-01, 已深读）
