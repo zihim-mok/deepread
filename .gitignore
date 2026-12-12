@@ -9,3 +9,6 @@ __pycache__/
 
 # 下载的材料本体（PDF 等），不随仓库分发
 downloads/
+
+# 本地备份不入 git
+backups/
