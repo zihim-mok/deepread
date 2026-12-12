@@ -46,9 +46,14 @@ def _solve_waf_challenge(body: str) -> dict | None:
     挑战脚本是每次随机混淆的，不硬解——交给 node 执行，stub 掉
     document.cookie / location / setTimeout 后收集 cookie。node 不可用时
     返回 None（走纯重试路径）。
+
+    DR-04 加固：只处理确有挑战特征的小体积页面（真实挑战页 ~1KB），
+    超长响应体一律拒绝执行——绝不让 node 跑任意来源的大段脚本。
     """
     js = body.replace("<script>", "").replace("</script>", "").strip()
     if "EO_Bot_Ssid" not in js:
+        return None
+    if len(js) > 16_384:  # 真实挑战页远小于此；异常体积直接放弃
         return None
     stub = (
         "var __cookies={};"
@@ -63,7 +68,11 @@ def _solve_waf_challenge(body: str) -> dict | None:
             capture_output=True, text=True, timeout=20)
         if out.returncode == 0 and out.stdout.strip():
             got = json.loads(out.stdout.strip())
-            return got if got else None
+            # 只接受 {str: str} 形状的 cookie 字典，其余输出视为执行失败
+            if isinstance(got, dict) and got and all(
+                    isinstance(k, str) and isinstance(v, str)
+                    for k, v in got.items()):
+                return got
     except Exception:
         pass
     return None

@@ -139,13 +139,18 @@ def seed_memory(conn: sqlite3.Connection) -> None:
 
 
 def main() -> None:
+    import argparse
+    parser = argparse.ArgumentParser(description="seed demo data (destructive)")
+    parser.add_argument("--force", action="store_true",
+                        help="重建已存在的演示库（会删除库内现有数据）")
+    args = parser.parse_args()
     DATA_DIR.mkdir(exist_ok=True)
-    mats = _apply_and_open(MATERIALS_DB, "materials_schema.sql")
+    mats = _apply_and_open(MATERIALS_DB, "materials_schema.sql", force=args.force)
     seed_materials(mats)
     mats.commit()
     mats.close()
 
-    mem = _apply_and_open(MEMORY_DB, "memory_schema.sql")
+    mem = _apply_and_open(MEMORY_DB, "memory_schema.sql", force=args.force)
     seed_memory(mem)
     mem.commit()
     mem.close()
@@ -153,9 +158,30 @@ def main() -> None:
     print(f"seeded: {MEMORY_DB}")
 
 
-def _apply_and_open(db_path: pathlib.Path, schema_name: str) -> sqlite3.Connection:
-    if db_path.exists():
-        db_path.unlink()  # 演示库：每次播种重建
+def _apply_and_open(db_path: pathlib.Path, schema_name: str,
+                    force: bool = False) -> sqlite3.Connection:
+    """打开库并套用 schema。DR-16 止损：库文件已存在且有数据时默认拒绝
+    播种（防止一条命令清空真实管道数据），仅显式 force=True 才重建。"""
+    if db_path.exists() and not force:
+        existing = sqlite3.connect(db_path)
+        try:
+            tables = {r[0] for r in existing.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            has_data = False
+            for t in ("documents", "materials", "promises"):
+                if t in tables:
+                    n = existing.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    if n:
+                        has_data = True
+                        break
+        finally:
+            existing.close()
+        if has_data:
+            raise SystemExit(
+                f"refusing to seed: {db_path} already contains data "
+                f"(pass --force to rebuild the demo database)")
+    elif db_path.exists():
+        db_path.unlink()  # 显式 force：演示库重建
     conn = sqlite3.connect(db_path)
     _apply_schema(conn, schema_name)
     return conn

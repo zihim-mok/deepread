@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from app.core import agent, auth, memory
-from app.db.connection import MEMORY_DB, get_materials_conn
+from app.db.connection import MEMORY_DB, ensure_data_dir, get_materials_conn
 from app.db.seed import _apply_schema
 from app.llm import get_provider_config
 from app.pipeline import jobs, research
@@ -25,6 +25,7 @@ app = FastAPI(title="deepread", version="0.2.0")
 auth.apply_auth(app)
 
 # 确保双库 schema 存在（空库也能启动，数据全部来自真实管道）
+ensure_data_dir()
 _apply_schema(get_materials_conn(), "materials_schema.sql")
 _apply_schema(sqlite3.connect(MEMORY_DB), "memory_schema.sql")
 

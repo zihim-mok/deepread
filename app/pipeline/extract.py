@@ -80,6 +80,30 @@ def _norm_text(s: str) -> str:
     return re.sub(r"\s+", "", str(s))
 
 
+def _value_confirmed(value: str, hay: str) -> bool:
+    """严格比对（DR-07 止损）：抽取值是否真的出现在页面文本上。
+
+    - 整值归一化命中 → confirmed
+    - 数值类：所有数字 token（去千分位逗号，忽略 ≥2 位）都命中才算 confirmed。
+      旧逻辑"任意 token 命中即 confirmed"会把 value="增长 15%" 与仅含
+      "15" 的无关页面混同，mismatch 率被系统性低估——反向核验必须全命中。
+    - 纯文字值且整值不中 → mismatch
+    """
+    needle = _norm_text(value)
+    if needle and needle in hay:
+        return True
+    raw_tokens = re.findall(r"\d+(?:[,.]\d+)*", value)
+    tokens = []
+    for t in raw_tokens:
+        t = t.strip(",.")
+        if len(t) >= 2:
+            tokens.append(t)
+    if tokens:
+        hay_plain = hay.replace(",", "")
+        return all(t in hay or t.replace(",", "") in hay_plain for t in tokens)
+    return False
+
+
 def audit_material(material_id: str) -> dict:
     """审计 Agent：逐条核对抽取记录是否真的出现在其引用页的原文上。
 
@@ -125,16 +149,10 @@ def audit_material(material_id: str) -> dict:
         page = r["page"]
         if value is None or not page or page not in page_text:
             status = "not_found"
+        elif _value_confirmed(value, page_text[page]):
+            status = "confirmed"
         else:
-            hay = page_text[page]
-            needle = _norm_text(value)
-            if needle and needle in hay:
-                status = "confirmed"
-            else:
-                # 数值类引用逐 token 宽容比对（"1.67 元"→"1.67"也算找到）
-                tokens = [t for t in re.findall(r"\d[\d,.]*\d|\d", value) if len(t) >= 2]
-                status = "confirmed" if any(_norm_text(t) in hay for t in tokens) \
-                    else "mismatch"
+            status = "mismatch"
         counts[status] += 1
         verdicts.append((r["id"], status))
 
@@ -179,10 +197,57 @@ def _credit_snapshot(code: str) -> None:
     memory.record_credit(code, score, reason)
 
 
+def _run_verify(code: str, old_rows: list, text: str,
+                token_material_id: str) -> dict:
+    """承诺核验共用实现：old_rows 为待核验的 pending 承诺行，
+    text 为对照报告文本，token 记到 token_material_id 名下。"""
+    if not old_rows:
+        return {"verified": 0, "reason": "no pending promises"}
+    if not text.strip():
+        return {"verified": 0, "reason": "no text"}
+
+    plist = [{"id": r["id"], "content": r["content_zh"],
+              "promised_on": r["promised_on"], "due": r["due_date"]}
+             for r in old_rows]
+    out = chat([{
+        "role": "user",
+        "content": VERIFY_PROMPT.format(
+            promises=json.dumps(plist, ensure_ascii=False), text=text),
+    }], temperature=0.1)
+    data = _parse_json_loose(out["content"])
+    if data is None:
+        return {"verified": 0, "reason": "parse failed", "tokens": out["tokens"]}
+
+    conn = get_materials_conn()
+    try:
+        n = 0
+        for v in (data.get("verdicts") or []):
+            if not isinstance(v, dict) or v.get("id") not in {r["id"] for r in old_rows}:
+                continue
+            status = v.get("status")
+            if status not in ("fulfilled", "partial", "unfulfilled", "pending"):
+                continue
+            conn.execute(
+                "UPDATE promises SET status = ?, verdict_note = ? WHERE id = ?",
+                (status, _clean_str(v.get("note"), 200), v["id"]))
+            n += 1
+        # 核验消耗并入材料 token 账本
+        conn.execute(
+            "UPDATE materials SET tokens = tokens + ? WHERE id = ?",
+            (out["tokens"], token_material_id))
+        conn.commit()
+    finally:
+        conn.close()
+    # 承诺台账有新判定 → 重算信用分（L2）
+    try:
+        _credit_snapshot(code)
+    except Exception:
+        pass
+    return {"verified": n, "tokens": out["tokens"]}
+
+
 def verify_promises_vs(material_id: str, code: str, new_text: str) -> dict:
     """拿新报告文本逐条核验该公司更早期报告做出的 pending 承诺。"""
-    if not new_text.strip():
-        return {"verified": 0, "reason": "no text"}
     conn = get_materials_conn()
     try:
         new_doc = conn.execute(
@@ -197,47 +262,28 @@ def verify_promises_vs(material_id: str, code: str, new_text: str) -> dict:
             (code, new_doc["pub_date"])).fetchall()
     finally:
         conn.close()
-    if not old:
-        return {"verified": 0, "reason": "no older pending promises"}
+    return _run_verify(code, old, new_text, material_id)
 
-    plist = [{"id": r["id"], "content": r["content_zh"],
-              "promised_on": r["promised_on"], "due": r["due_date"]}
-             for r in old]
-    out = chat([{
-        "role": "user",
-        "content": VERIFY_PROMPT.format(
-            promises=json.dumps(plist, ensure_ascii=False), text=new_text),
-    }], temperature=0.1)
-    data = _parse_json_loose(out["content"])
-    if data is None:
-        return {"verified": 0, "reason": "parse failed", "tokens": out["tokens"]}
 
+def verify_promises_for_material(material_id: str, code: str, text: str) -> dict:
+    """核验指定材料自身做出的 pending 承诺（DR-08 止损）。
+
+    场景：旧报告后深读、库中已有更新的定期报告时，用那份更新报告的
+    文本核验本材料刚入库的承诺。旧 verify_promises_vs 在这里语义错位：
+    它会去找"比本材料更早"的承诺（本材料自己的承诺恰好被 pub_date 条件
+    排除），导致反向核验永远核不到刚入库的新承诺。
+    """
     conn = get_materials_conn()
     try:
-        n = 0
-        for v in (data.get("verdicts") or []):
-            if not isinstance(v, dict) or v.get("id") not in {r["id"] for r in old}:
-                continue
-            status = v.get("status")
-            if status not in ("fulfilled", "partial", "unfulfilled", "pending"):
-                continue
-            conn.execute(
-                "UPDATE promises SET status = ?, verdict_note = ? WHERE id = ?",
-                (status, _clean_str(v.get("note"), 200), v["id"]))
-            n += 1
-        # 核验消耗并入材料 token 账本
-        conn.execute(
-            "UPDATE materials SET tokens = tokens + ? WHERE id = ?",
-            (out["tokens"], material_id))
-        conn.commit()
+        rows = conn.execute(
+            "SELECT p.id, p.content_zh, p.due_date, d.pub_date AS promised_on"
+            " FROM promises p JOIN materials m ON m.id = p.material_id"
+            " JOIN documents d ON d.id = m.doc_id"
+            " WHERE p.material_id = ? AND p.status = 'pending'",
+            (material_id,)).fetchall()
     finally:
         conn.close()
-    # 承诺台账有新判定 → 重算信用分（L2）
-    try:
-        _credit_snapshot(code)
-    except Exception:
-        pass
-    return {"verified": n, "tokens": out["tokens"]}
+    return _run_verify(code, rows, text, material_id)
 
 
 def verify_promises(code: str) -> dict:
@@ -282,7 +328,9 @@ def _backfill_verify(material_id: str, code: str, base_result: dict | None) -> d
     if newer is None:
         return None
     _, text, _ = _pdf_pages_text_periodic(newer["pdf_path"])
-    result = verify_promises_vs(material_id, code, text)
+    # DR-08 止损：核验目标是本材料（旧报告）刚入库的 pending 承诺，
+    # 而不是"比本材料更早"的承诺（后者是 verify_promises_vs 的正向语义）。
+    result = verify_promises_for_material(material_id, code, text)
     merged = {"verified": (base_result or {}).get("verified", 0) + result.get("verified", 0),
               "tokens": (base_result or {}).get("tokens", 0) + result.get("tokens", 0)}
     return merged

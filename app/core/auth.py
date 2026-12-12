@@ -28,8 +28,10 @@ TOKEN_TTL = 14 * 86400  # 两周
 _tokens: dict[str, float] = {}
 _login_fails: list[float] = []  # 登录失败时间戳（滑动窗口限流）
 
-# 未启用认证的豁免路径（只读健康检查与登录本身）
-PUBLIC_PATHS = ("/healthz", "/api/auth/login", "/api/auth/check", "/api/auth/debug")
+# 未启用认证的豁免路径（只读健康检查与登录本身）。
+# DR-02 止损：收敛豁免面——/api/auth/debug 已无对应端点，从豁免名单移除，
+# 防止未来加回调试端点时默认暴露在公网。
+PUBLIC_PATHS = ("/healthz", "/api/auth/login", "/api/auth/check")
 
 
 def _sha(text: str) -> str:
