@@ -1,0 +1,11 @@
+# 密钥与环境配置
+.env
+
+# 数据与运行产物
+data/
+__pycache__/
+*.pyc
+.venv/
+
+# 下载的材料本体（PDF 等），不随仓库分发
+downloads/

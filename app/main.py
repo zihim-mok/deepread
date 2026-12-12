@@ -1,0 +1,553 @@
+"""deepread API 入口（FastAPI）。
+
+数据分两库：材料库（真实管道产物）与记忆库（L2/L3/L4 长期状态）。
+全部数据来自真实管道（东财公开接口 + DeepSeek 抽取），无演示数据。
+"""
+from __future__ import annotations
+
+import json
+import pathlib
+import sqlite3
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel
+
+from app.core import agent, auth, memory
+from app.db.connection import MEMORY_DB, get_materials_conn
+from app.db.seed import _apply_schema
+from app.llm import get_provider_config
+from app.pipeline import jobs, research
+
+FRONTEND = pathlib.Path(__file__).resolve().parents[1] / "frontend" / "web" / "app.html"
+
+app = FastAPI(title="deepread", version="0.2.0")
+auth.apply_auth(app)
+
+# 确保双库 schema 存在（空库也能启动，数据全部来自真实管道）
+_apply_schema(get_materials_conn(), "materials_schema.sql")
+_apply_schema(sqlite3.connect(MEMORY_DB), "memory_schema.sql")
+
+
+class AuthBody(BaseModel):
+    user: str
+    password: str = ""
+
+
+@app.post("/api/auth/login")
+def api_login(body: dict, response: Response):
+    user = str(body.get("user") or "")
+    password = str(body.get("pass") or body.get("password") or "")
+    token = auth.login(user, password)
+    if not token:
+        raise HTTPException(401, "wrong credentials")
+    response.set_cookie("deepread_token", token, max_age=14 * 86400,
+                        httponly=True, samesite="lax")
+    return {"token": token, "user": user}
+
+
+@app.post("/api/auth/logout")
+def api_logout(request: Request):
+    auth_header = request.headers.get("Authorization", "")
+    token = auth_header[7:] if auth_header.startswith("Bearer ") else ""
+    if token:
+        auth.revoke_token(token)
+    return {"ok": True}
+
+
+@app.get("/api/auth/check")
+def api_auth_check():
+    # check 逻辑在中间件里(带 token 访问即校验),到达这里就是有效
+    return {"ok": True}
+
+
+class ChatBody(BaseModel):
+    question: str
+    session_id: int | None = None
+
+
+class GlobalChatBody(BaseModel):
+    question: str
+
+
+class ResearchBody(BaseModel):
+    query: str
+    max_reports: int = 2
+
+
+def _rows(conn, sql: str, params: tuple = ()) -> list[dict]:
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+@app.get("/healthz")
+def healthz():
+    cfg = get_provider_config()
+    return {
+        "status": "ok",
+        "version": "0.2.0",
+        "data_mode": "live",
+        "llm": {"provider": cfg["provider"], "configured": cfg["configured"]},
+    }
+
+
+@app.get("/api/search")
+def search_stock(q: str):
+    """股票名称/代码模糊搜索（东财 suggest，真实接口）。"""
+    from app.pipeline import eastmoney
+
+    return eastmoney.suggest(q)
+
+
+@app.post("/api/research")
+def start_research(body: ResearchBody):
+    """输入股票名/代码 → 后台研究任务（抓真实研报 → DeepSeek 抽取 → 落库）。
+
+    分钟级任务，立即返回 job_id，前端轮询 GET /api/job/{id} 拿实时进度。
+    """
+    q = body.query.strip()
+    if not q:
+        raise HTTPException(422, "query is empty")
+    mr = max(1, min(body.max_reports, 4))
+    job_id = jobs.start(lambda log: research.run_research(q, mr, log))
+    return {"job_id": job_id}
+
+
+@app.get("/api/job/{job_id}")
+def job_status(job_id: str):
+    """后台任务进度：实时日志 + 完成状态 + 结果。"""
+    job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "job not found")
+    return job
+
+
+@app.get("/api/companies")
+def list_companies():
+    """主界面总表：每家公司一次性带回全部聚合指标（兑现率/语气/回避/核实率/token）。"""
+    conn = get_materials_conn()
+    try:
+        comps = [dict(r) for r in conn.execute("SELECT * FROM companies ORDER BY code")]
+        out = []
+        for row in comps:
+            code = row["code"]
+            hist = memory.get_credit_history(code)
+            row["credit_score"] = hist[-1]["score"] if hist else None
+            row["score_delta"] = (
+                hist[-1]["score"] - hist[-2]["score"]) if len(hist) >= 2 else None
+            row["materials_count"] = conn.execute(
+                "SELECT COUNT(*) AS n FROM documents WHERE code = ?", (code,)
+            ).fetchone()["n"]
+            prom = conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN status IN"
+                " ('fulfilled','partial') THEN 1 ELSE 0 END),0) AS done"
+                " FROM promises WHERE code = ?", (code,)).fetchone()
+            row["promises_count"] = prom["n"]
+            row["fulfilled_rate"] = (
+                round(prom["done"] * 100 / prom["n"]) if prom["n"] else None)
+            tone = conn.execute(
+                "SELECT tone_score FROM tone_points WHERE code = ?"
+                " ORDER BY date DESC LIMIT 1", (code,)).fetchone()
+            row["latest_tone"] = tone["tone_score"] if tone else None
+            row["evasion_count"] = conn.execute(
+                "SELECT COUNT(*) AS n FROM qa_pairs WHERE code = ? AND flagged = 1",
+                (code,)).fetchone()["n"]
+            aud = conn.execute(
+                "SELECT COALESCE(SUM(confirmed),0) AS c,"
+                " COALESCE(SUM(mismatch),0) AS m,"
+                " COALESCE(SUM(not_found),0) AS nf"
+                " FROM audit_stats WHERE material_id IN"
+                " (SELECT id FROM materials WHERE doc_id IN"
+                "  (SELECT id FROM documents WHERE code = ?))", (code,)).fetchone()
+            # 核实率口径：可核对记录（有值且页码有效）中与原文一致的比例；
+            # 无法核对的（null 值/无页码）单列展示，不进分母扣分。
+            row["audit_rate"] = (
+                round(aud["c"] * 100 / (aud["c"] + aud["m"]))
+                if (aud["c"] + aud["m"]) else None)
+            row["audit_mismatch"] = aud["m"]
+            row["tokens"] = conn.execute(
+                "SELECT COALESCE(SUM(m.tokens),0) AS t FROM materials m"
+                " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?",
+                (code,)).fetchone()["t"]
+            out.append(row)
+        return out
+    finally:
+        conn.close()
+
+
+def _check_company(code: str) -> None:
+    conn = get_materials_conn()
+    try:
+        if not conn.execute("SELECT 1 FROM companies WHERE code = ?", (code,)).fetchone():
+            raise HTTPException(404, f"company {code} not found")
+    finally:
+        conn.close()
+
+
+@app.get("/api/company/{code}/overview")
+def company_overview(code: str):
+    _check_company(code)
+    conn = get_materials_conn()
+    try:
+        comp = conn.execute("SELECT * FROM companies WHERE code = ?", (code,)).fetchone()
+        if comp is None:
+            raise HTTPException(404)
+        audit = conn.execute(
+            "SELECT COALESCE(SUM(confirmed),0) AS confirmed,"
+            " COALESCE(SUM(mismatch),0) AS mismatch,"
+            " COALESCE(SUM(not_found),0) AS not_found"
+            " FROM audit_stats WHERE material_id IN"
+            " (SELECT id FROM materials WHERE doc_id IN (SELECT id FROM documents WHERE code = ?))",
+            (code,),
+        ).fetchone()
+        counts = {}
+        for table, key in [
+            ("promises", "promises"), ("tone_points", "tone_points"),
+            ("qa_pairs", "qa_pairs"), ("documents", "materials"),
+        ]:
+            n = conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE code = ?", (code,)
+            ).fetchone()
+            counts[key] = n["n"]
+        evasion = conn.execute(
+            "SELECT COUNT(*) AS n FROM qa_pairs WHERE code = ? AND flagged = 1", (code,)
+        ).fetchone()
+        hist = memory.get_credit_history(code)
+        facts = memory.get_valid_facts(code)
+        return {
+            "company": dict(comp),
+            "credit_score": hist[-1]["score"] if hist else None,
+            "credit_history": [dict(r) for r in hist],
+            "archive_facts": [dict(r) for r in facts],
+            "counts": counts,
+            "evasion_flagged": evasion["n"],
+            "audit": {k: audit[k] for k in ("confirmed", "mismatch", "not_found")},
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/company/{code}/promises")
+def company_promises(code: str):
+    _check_company(code)
+    conn = get_materials_conn()
+    try:
+        return _rows(conn, "SELECT * FROM promises WHERE code = ? ORDER BY pub_date", (code,))
+    finally:
+        conn.close()
+
+
+@app.get("/api/company/{code}/tone")
+def company_tone(code: str):
+    _check_company(code)
+    conn = get_materials_conn()
+    try:
+        return _rows(conn, "SELECT * FROM tone_points WHERE code = ? ORDER BY date", (code,))
+    finally:
+        conn.close()
+
+
+@app.get("/api/company/{code}/evasion")
+def company_evasion(code: str):
+    _check_company(code)
+    conn = get_materials_conn()
+    try:
+        return _rows(conn, "SELECT * FROM qa_pairs WHERE code = ? ORDER BY similarity", (code,))
+    finally:
+        conn.close()
+
+
+@app.get("/api/company/{code}/materials")
+def company_materials(code: str):
+    _check_company(code)
+    conn = get_materials_conn()
+    try:
+        rows = _rows(
+            conn,
+            "SELECT m.id AS material_id, d.id AS doc_id, d.title, d.source,"
+            " d.pub_date, d.pages, d.read_pages, m.status, m.tokens"
+            " FROM documents d LEFT JOIN materials m ON m.doc_id = d.id"
+            " WHERE d.code = ? ORDER BY d.pub_date DESC",
+            (code,),
+        )
+    finally:
+        conn.close()
+    import json as _json
+    for r in rows:
+        try:
+            r["read_count"] = len(_json.loads(r.pop("read_pages") or "[]"))
+        except Exception:
+            r["read_count"] = None
+    return rows
+
+
+@app.get("/api/material/{material_id}")
+def material_detail(material_id: str):
+    conn = get_materials_conn()
+    try:
+        doc = conn.execute(
+            "SELECT d.*, m.tokens FROM documents d JOIN materials m ON m.doc_id = d.id"
+            " WHERE m.id = ?",
+            (material_id,),
+        ).fetchone()
+        if doc is None:
+            raise HTTPException(404, "material not found")
+        audit = conn.execute(
+            "SELECT * FROM audit_stats WHERE material_id = ?", (material_id,)
+        ).fetchone()
+        ext = _rows(
+            conn,
+            "SELECT field, value, page, status FROM extraction_records WHERE material_id = ?"
+            " ORDER BY rowid",
+            (material_id,),
+        )
+        return {
+            "material": dict(doc),
+            "audit": dict(audit) if audit else None,
+            "extraction": ext,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/material/{material_id}/process")
+def process_material(material_id: str, force: bool = False):
+    """深读单份材料：下载 PDF → 智能选页 → DeepSeek 抽取 → 落库。
+
+    force=true 时对已 done 的材料强制重读（管道升级后刷新旧抽取结果）。
+    """
+    from app.pipeline import extract as extract_pipeline
+
+    conn = get_materials_conn()
+    try:
+        row = conn.execute(
+            "SELECT m.id, m.status, d.title, d.source FROM materials m"
+            " JOIN documents d ON d.id = m.doc_id WHERE m.id = ?",
+            (material_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise HTTPException(404, "material not found")
+    if row["status"] == "done" and not force:
+        return {"material_id": material_id, "status": "done", "already": True}
+    try:
+        result = extract_pipeline.process_material(
+            material_id, material_id[2:], row["title"], row["source"] or "broker_report")
+    except Exception as exc:
+        raise HTTPException(502, f"深读失败: {str(exc)[:200]}")
+    if result["status"] != "done":
+        raise HTTPException(422, result.get("reason", "抽取失败"))
+    return result
+
+
+@app.get("/api/company/{code}/extractions")
+def company_extractions(code: str):
+    """全公司抽取记录（评级/目标价/现价等字段 + 报告日期），供可视化聚合。"""
+    _check_company(code)
+    conn = get_materials_conn()
+    try:
+        return _rows(
+            conn,
+            "SELECT e.field, e.value, e.page, d.pub_date, d.title"
+            " FROM extraction_records e JOIN materials m ON m.id = e.material_id"
+            " JOIN documents d ON d.id = m.doc_id"
+            " WHERE d.code = ? ORDER BY d.pub_date",
+            (code,),
+        )
+    finally:
+        conn.close()
+
+
+@app.post("/api/company/{code}/verify_promises")
+def verify_promises(code: str):
+    """手动触发承诺核验：用最新已深读定期报告对照全部 pending 承诺。"""
+    _check_company(code)
+    from app.pipeline import extract as extract_pipeline
+
+    result = extract_pipeline.verify_promises(code)
+    if result.get("verified", 0) == 0 and result.get("reason"):
+        raise HTTPException(422, result["reason"])
+    return result
+
+
+@app.post("/api/company/{code}/process_all")
+def start_process_all(code: str):
+    """一键分析：后台深读该公司全部 pending 材料（上限 8 份控制成本）。"""
+    _check_company(code)
+    conn = get_materials_conn()
+    try:
+        rows = conn.execute(
+            "SELECT m.id, d.title, d.source FROM materials m"
+            " JOIN documents d ON d.id = m.doc_id"
+            " WHERE d.code = ? AND m.status = 'pending'"
+            " ORDER BY d.pub_date DESC LIMIT 8", (code,)).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        raise HTTPException(422, "没有待深读的材料")
+    todo = [(r["id"], r["id"][2:], r["title"], r["source"] or "broker_report")
+            for r in rows]
+
+    def run(log) -> dict:
+        from app.pipeline import extract as extract_pipeline
+        results = []
+        for i, (mid, info_code, title, source) in enumerate(todo, 1):
+            log(f"[{i}/{len(todo)}] 深读 《{title[:40]}》…")
+            try:
+                result = extract_pipeline.process_material(mid, info_code, title, source)
+                results.append(result)
+                if result["status"] == "done":
+                    log(f"  ✓ tone={result.get('tone') or '—'}"
+                        f" tokens={result.get('tokens') or 0}", "ok")
+                else:
+                    log(f"  ✗ {result.get('reason', '抽取失败')}", "err")
+            except Exception as exc:
+                results.append({"material_id": mid, "status": "failed",
+                                "reason": str(exc)[:200]})
+                log(f"  ✗ {str(exc)[:120]}", "err")
+        log(f"完成：{sum(1 for r in results if r['status'] == 'done')}/{len(results)} 份成功", "ok")
+        return {"code": code, "processed": results}
+
+    job_id = jobs.start(run)
+    return {"job_id": job_id, "total": len(todo)}
+
+
+@app.post("/api/company/{code}/audit_all")
+def audit_all(code: str):
+    """审计 Agent：对公司全部已深读材料的抽取记录做三态引用核验（存量回填入口）。"""
+    _check_company(code)
+    from app.pipeline import extract as extract_pipeline
+
+    conn = get_materials_conn()
+    try:
+        mids = [r["id"] for r in conn.execute(
+            "SELECT m.id FROM materials m JOIN documents d ON d.id = m.doc_id"
+            " WHERE d.code = ? AND m.status = 'done'", (code,)).fetchall()]
+    finally:
+        conn.close()
+    total = {"audited": 0, "confirmed": 0, "mismatch": 0, "not_found": 0}
+    for mid in mids:
+        try:
+            r = extract_pipeline.audit_material(mid)
+            for k in total:
+                total[k] += r.get(k, 0)
+        except Exception:
+            continue
+    return {"code": code, "materials": len(mids), **total}
+
+
+@app.post("/api/company/{code}/chat")
+def company_chat(code: str, body: ChatBody):
+    _check_company(code)
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(422, "question is empty")
+    return agent.chat_answer(code, question, body.session_id)
+
+
+@app.get("/api/company/{code}/chat/history")
+def company_chat_history(code: str):
+    _check_company(code)
+    return agent.get_history(code)
+
+
+def _match_companies(q: str, comps: list[dict]) -> list[dict]:
+    """把问题匹配到已覆盖公司：全名/代码 > 银行类缩写（建行/工行/招行式）> 前两字简称。
+
+    简称只在唯一命中时采纳，避免"新华"这类歧义误路由。
+    """
+    full = [c for c in comps
+            if (c["name_zh"] and c["name_zh"] in q) or c["code"] in q]
+    if full:
+        return full
+    bank = [c for c in comps
+            if len(c["name_zh"] or "") >= 4 and c["name_zh"].endswith("银行")
+            and (c["name_zh"][0] + "行") in q]
+    if bank:
+        return bank
+    short = [c for c in comps
+             if c["name_zh"] and len(c["name_zh"]) >= 4 and c["name_zh"][:2] in q]
+    if short and len({c["code"] for c in short}) == 1:
+        return short
+    return []
+
+
+@app.post("/api/chat/global")
+def global_chat(body: GlobalChatBody):
+    """主页全局对话入口：问题里带了已覆盖公司 → 直接交给该公司 Agent 回答；
+    看起来像股票名/代码 → 返回 research 指令让前端走研究流程；否则如实说找不到。"""
+    q = body.question.strip()
+    if not q:
+        raise HTTPException(422, "question is empty")
+    conn = get_materials_conn()
+    try:
+        comps = [dict(r) for r in conn.execute(
+            "SELECT code, name_zh, name_en, last_processed FROM companies"
+            " ORDER BY last_processed DESC").fetchall()]
+    finally:
+        conn.close()
+    matched = _match_companies(q, comps)
+    if matched:
+        # 同名歧义时取最近处理的一家，前端可展示候选
+        target = matched[0]
+        result = agent.chat_answer(target["code"], q)
+        result["type"] = "chat"
+        result["company"] = {"code": target["code"], "name": target["name_zh"]}
+        result["ambiguous"] = [c["code"] for c in matched[1:]]
+        return result
+    # 不是已覆盖公司：看是不是股票（东财 suggest），是则让前端走研究流程
+    from app.pipeline import eastmoney
+    resolved = None
+    try:
+        resolved = eastmoney.resolve_code(q)
+    except Exception:
+        resolved = None
+    if resolved:
+        return {"type": "research", "query": resolved[0],
+                "company": {"code": resolved[0], "name": resolved[1]}}
+    return {"type": "none",
+            "companies": [{"code": c["code"], "name": c["name_zh"]} for c in comps[:6]]}
+
+
+@app.get("/api/chat/recent")
+def chat_recent(limit: int = 12):
+    """最近提问（跨公司，L3 会话），主页展示并可点击回跳。
+
+    会话在 memory.db、公司名在 materials.db，分两步取再拼。
+    """
+    import sqlite3
+    mem = sqlite3.connect(MEMORY_DB)
+    mem.row_factory = sqlite3.Row
+    try:
+        rows = [dict(r) for r in mem.execute(
+            "SELECT s.code, m.content AS question, m.created_at AS asked_at"
+            " FROM messages m JOIN sessions s ON s.id = m.session_id"
+            " WHERE m.role = 'user' AND s.code IS NOT NULL"
+            " ORDER BY m.id DESC LIMIT ?", (max(1, min(limit, 50)) * 3,)).fetchall()]
+    finally:
+        mem.close()
+    names: dict[str, str] = {}
+    conn = get_materials_conn()
+    try:
+        for r in conn.execute("SELECT code, name_zh FROM companies"):
+            names[r["code"]] = r["name_zh"]
+    finally:
+        conn.close()
+    out = []
+    seen = set()
+    for r in rows:
+        key = (r["code"], r["question"])
+        if key in seen:  # 同一问题只保留最近一次
+            continue
+        seen.add(key)
+        r["company"] = names.get(r["code"], r["code"])
+        out.append(r)
+        if len(out) >= max(1, min(limit, 50)):
+            break
+    return out
+
+
+@app.get("/")
+@app.get("/ui")
+def ui():
+    return FileResponse(FRONTEND, media_type="text/html")
