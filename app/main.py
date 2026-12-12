@@ -19,7 +19,8 @@ from app.db.seed import _apply_schema
 from app.llm import get_provider_config
 from app.pipeline import jobs, research
 
-FRONTEND = pathlib.Path(__file__).resolve().parents[1] / "frontend" / "web" / "app.html"
+FRONTEND_DIR = pathlib.Path(__file__).resolve().parents[1] / "frontend" / "web"
+FRONTEND = FRONTEND_DIR / "index.html"
 
 app = FastAPI(title="deepread", version="0.2.0")
 auth.apply_auth(app)
@@ -56,6 +57,34 @@ def _migrate_fts_tokenizer() -> None:
 
 
 _migrate_fts_tokenizer()
+
+# V2.1 来源信息迁移（幂等）+ 存量回填（后台线程，不阻塞启动）
+from app.db.migrate import migrate_sources
+
+_migrated_cols = migrate_sources()
+
+
+def _sources_need_backfill() -> bool:
+    conn = get_materials_conn()
+    try:
+        return bool(conn.execute(
+            "SELECT 1 FROM documents WHERE (source = 'broker_report' AND broker IS NULL)"
+            " OR (source = 'periodic_report' AND platform IS NULL) LIMIT 1"
+        ).fetchone())
+    finally:
+        conn.close()
+
+
+if _migrated_cols or _sources_need_backfill():
+    import threading
+
+    def _backfill_async():
+        try:
+            research.backfill_sources()
+        except Exception:
+            pass  # 失败下次启动重试（回填幂等，只填空列）
+
+    threading.Thread(target=_backfill_async, daemon=True).start()
 
 
 class AuthBody(BaseModel):
@@ -137,7 +166,8 @@ def start_research(body: ResearchBody):
     if not q:
         raise HTTPException(422, "query is empty")
     mr = max(1, min(body.max_reports, 4))
-    job_id = jobs.start(lambda log: research.run_research(q, mr, log))
+    job_id = jobs.start(lambda log: research.run_research(q, mr, log),
+                        kind=f"研究 {q}")
     return {"job_id": job_id}
 
 
@@ -176,6 +206,8 @@ def list_companies():
             # Epic C 履约率口径：（已兑现 + 0.5×部分兑现）/ 可判定数 ×100，
             # 无可判定承诺时不给数（不编造）。
             judged = prom["ful"] + prom["part"] + prom["unf"]
+            row["promises_judged"] = judged
+            row["promises_pending"] = prom["n"] - judged
             row["fulfilled_rate"] = (
                 round((prom["ful"] + 0.5 * prom["part"]) * 100 / judged)
                 if judged else None)
@@ -306,7 +338,8 @@ def company_materials(code: str):
         rows = _rows(
             conn,
             "SELECT m.id AS material_id, d.id AS doc_id, d.title, d.source,"
-            " d.pub_date, d.pages, d.read_pages, m.status, m.tokens"
+            " d.pub_date, d.pages, d.read_pages, m.status, m.tokens,"
+            " d.broker, d.platform, d.source_url, d.pdf_url, d.author, d.report_period"
             " FROM documents d LEFT JOIN materials m ON m.doc_id = d.id"
             " WHERE d.code = ? ORDER BY d.pub_date DESC",
             (code,),
@@ -389,24 +422,79 @@ def doc_pdf(doc_id: str):
         raise HTTPException(403, "pdf path not allowed")
     if not path.exists():
         raise HTTPException(404, "pdf file missing on disk")
+    # inline：不带 filename（那会触发 attachment 响应导致 iframe 下载而非内嵌）
     return FileResponse(str(path), media_type="application/pdf",
-                        filename=f"{row['title'][:40]}.pdf")
+                        headers={"Content-Disposition": "inline"})
+
+
+@app.get("/api/doc/{doc_id}/pages")
+def doc_pages(doc_id: str):
+    """阅读器右侧文本层：全部页文本（每页不截断）+ 元信息。"""
+    conn = get_materials_conn()
+    try:
+        doc = conn.execute(
+            "SELECT id, title, code, pub_date, pages, broker, platform,"
+            " source_url, report_period FROM documents WHERE id = ?",
+            (doc_id,)).fetchone()
+        rows = conn.execute(
+            "SELECT page, text, chars FROM document_pages WHERE doc_id = ?"
+            " ORDER BY page", (doc_id,)).fetchall()
+    finally:
+        conn.close()
+    if doc is None:
+        raise HTTPException(404, "doc not found")
+    return {"doc": dict(doc), "pages": [dict(r) for r in rows]}
+
+
+@app.post("/api/doc/{doc_id}/ensure_pages")
+def doc_ensure_pages(doc_id: str):
+    """免 LLM 全文索引补建：已缓存 PDF 的文档提取页文本 + 建 FTS。"""
+    from app.pipeline import extract as extract_pipeline
+    result = extract_pipeline.ensure_pages(doc_id)
+    if not result.get("indexed"):
+        raise HTTPException(422, result.get("reason", "无法建立索引"))
+    return result
+
+
+@app.post("/api/doc/{doc_id}/fetch")
+def doc_fetch(doc_id: str):
+    """仅下载 PDF（不消耗 AI 分析额度）：阅读器「下载原文」入口。"""
+    conn = get_materials_conn()
+    try:
+        row = conn.execute(
+            "SELECT m.id AS material_id, d.source FROM documents d"
+            " LEFT JOIN materials m ON m.doc_id = d.id WHERE d.id = ?",
+            (doc_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise HTTPException(404, "doc not found")
+    from app.pipeline import cninfo, eastmoney
+    mid = row["material_id"] or ""
+    try:
+        if (row["source"] or "") == "periodic_report":
+            aid = mid[len("m_cninfo_"):] if mid.startswith("m_cninfo_") else doc_id[len("d_cninfo_"):]
+            path = cninfo.download_pdf(aid)
+        else:
+            path = eastmoney.download_pdf(doc_id[2:])
+    except Exception as exc:
+        raise HTTPException(502, f"下载失败: {str(exc)[:160]}")
+    return {"doc_id": doc_id, "pdf_path": str(path)}
 
 
 @app.get("/api/doc/{doc_id}/search")
 def doc_search(doc_id: str, q: str):
-    """Epic A：单文档内 FTS 全文检索（带 snippet，页级定位）。"""
+    """单文档内 FTS 全文检索（doc_id 直接过筛，不先公司后过滤）。"""
     from app.pipeline import extract as extract_pipeline
     conn = get_materials_conn()
     try:
-        code = conn.execute(
-            "SELECT code FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        exists = conn.execute(
+            "SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone()
     finally:
         conn.close()
-    if code is None:
+    if exists is None:
         raise HTTPException(404, "doc not found")
-    hits = extract_pipeline.search_pages(q, code["code"], limit=12)
-    return [h for h in hits if h["doc_id"] == doc_id]
+    return extract_pipeline.search_pages(q, doc_id=doc_id, limit=12)
 
 
 @app.get("/api/company/{code}/pages/search")
@@ -568,7 +656,7 @@ def start_process_all(code: str):
         log(f"完成：{sum(1 for r in results if r['status'] == 'done')}/{len(results)} 份成功", "ok")
         return {"code": code, "processed": results}
 
-    job_id = jobs.start(run)
+    job_id = jobs.start(run, kind=f"批量深读 {code}")
     return {"job_id": job_id, "total": len(todo)}
 
 
@@ -707,7 +795,103 @@ def chat_recent(limit: int = 12):
     return out
 
 
+@app.post("/api/company/{code}/backfill_history")
+def backfill_history(code: str, body: dict):
+    """补充历史定期报告：抓 N 年内定期报告 + 优先深读年报（最多 2 份控成本）。"""
+    _check_company(code)
+    years = max(1, min(int(body.get("years") or 3), 5))
+    job_id = jobs.start(lambda log: research.backfill_history(code, years, 2, log),
+                        kind=f"历史年报补充 {code}")
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs")
+def list_jobs(limit: int = 20):
+    """任务中心：最近后台任务（研究/批量深读）状态。"""
+    return jobs.list_jobs(limit)
+
+
+@app.get("/api/recent_activity")
+def recent_activity(limit: int = 12):
+    """首页「近期研究动态」：最近深读完成的材料 + 最近提问，混合按时间倒序。
+
+    全部来自真实数据，没有动态就不生成条目。
+    """
+    conn = get_materials_conn()
+    names: dict[str, str] = {}
+    try:
+        for r in conn.execute("SELECT code, name_zh FROM companies"):
+            names[r["code"]] = r["name_zh"]
+        mats = [dict(r) for r in conn.execute(
+            "SELECT d.code, d.title, d.source, d.broker, d.pub_date,"
+            " m.processed_at AS ts, m.status"
+            " FROM materials m JOIN documents d ON d.id = m.doc_id"
+            " WHERE m.processed_at IS NOT NULL"
+            " ORDER BY m.processed_at DESC LIMIT ?", (limit,)).fetchall()]
+    finally:
+        conn.close()
+    items = [{"type": "material", "company": names.get(m["code"], m["code"]),
+              "code": m["code"], "title": m["title"], "source": m["source"],
+              "broker": m["broker"], "ts": m["ts"], "status": m["status"]}
+             for m in mats]
+    try:
+        mem = sqlite3.connect(MEMORY_DB)
+        mem.row_factory = sqlite3.Row
+        try:
+            qs = [dict(r) for r in mem.execute(
+                "SELECT s.code, m.content AS question, m.created_at AS asked_at"
+                " FROM messages m JOIN sessions s ON s.id = m.session_id"
+                " WHERE m.role = 'user' AND s.code IS NOT NULL"
+                " ORDER BY m.id DESC LIMIT ?", (limit,)).fetchall()]
+        finally:
+            mem.close()
+        for q in qs:
+            items.append({"type": "question", "company": names.get(q["code"], q["code"]),
+                          "code": q["code"], "title": q["question"], "ts": q["asked_at"]})
+    except Exception:
+        pass
+    items.sort(key=lambda x: x["ts"] or "", reverse=True)
+    return items[:max(1, min(limit, 30))]
+
+
+@app.get("/api/global_search")
+def global_search(q: str):
+    """顶栏全局搜索：公司（名称/代码）+ 文档（标题/券商）+ 承诺内容。"""
+    term = f"%{q.strip()}%"
+    if q.strip() == "":
+        return {"companies": [], "documents": [], "promises": []}
+    conn = get_materials_conn()
+    try:
+        companies = _rows(conn,
+            "SELECT code, name_zh, sector_zh FROM companies"
+            " WHERE name_zh LIKE ? OR name_en LIKE ? OR code LIKE ? LIMIT 8",
+            (term, term, term))
+        documents = _rows(conn,
+            "SELECT d.id AS doc_id, d.code, d.title, d.broker, d.platform,"
+            " d.pub_date, d.source FROM documents d"
+            " WHERE d.title LIKE ? OR d.broker LIKE ? LIMIT 12", (term, term))
+        promises = _rows(conn,
+            "SELECT p.id, p.code, p.content_zh, p.status, p.pub_date"
+            " FROM promises p WHERE p.content_zh LIKE ? LIMIT 8", (term,))
+    finally:
+        conn.close()
+    return {"companies": companies, "documents": documents, "promises": promises}
+
+
 @app.get("/")
 @app.get("/ui")
 def ui():
     return FileResponse(FRONTEND, media_type="text/html")
+
+
+@app.get("/reader")
+def reader_page():
+    """独立阅读器（PDF.js 三栏）。"""
+    return FileResponse(FRONTEND_DIR / "reader.html", media_type="text/html")
+
+
+# 静态资源（js/css/vendor/reader.html，不含数据；/api/* 仍由认证中间件拦截）。
+# 挂在根路径、置于所有 API 路由之后：已注册路由优先命中，其余回落到静态文件。
+from fastapi.staticfiles import StaticFiles
+
+app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="static")

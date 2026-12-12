@@ -87,9 +87,11 @@ def test_04_backfill_verify_targets_own_promises(monkeypatch):
         conn.execute("INSERT OR IGNORE INTO companies VALUES"
                      " ('000338','测试公司','TestCo','测试','Test',NULL)")
         # doc_old（2026-03-01, 承诺来源）与 doc_new（2026-09-01, 已深读）
-        conn.execute("INSERT INTO documents VALUES"
+        conn.execute("INSERT INTO documents (id, code, title, source, pub_date,"
+                     " pages, read_pages, pdf_path, ocr_used) VALUES"
                      " ('d_old','000338','旧年报','periodic_report','2026-03-01',240,NULL,NULL,0)")
-        conn.execute("INSERT INTO documents VALUES"
+        conn.execute("INSERT INTO documents (id, code, title, source, pub_date,"
+                     " pages, read_pages, pdf_path, ocr_used) VALUES"
                      " ('d_new','000338','新年报','periodic_report','2026-09-01',260,NULL,'fake_new.pdf',0)")
         conn.execute("INSERT INTO materials VALUES"
                      " ('m_old','d_old','done',100,'2026-12-01T10:00:00')")
@@ -136,7 +138,8 @@ def test_05_seed_guard():
     conn = _apply_and_open(db, "materials_schema.sql")  # 空库：放行
     conn.execute("INSERT INTO companies VALUES"
                  " ('000338','测试公司','TestCo','测试','Test',NULL)")
-    conn.execute("INSERT INTO documents VALUES"
+    conn.execute("INSERT INTO documents (id, code, title, source, pub_date,"
+                 " pages, read_pages, pdf_path, ocr_used) VALUES"
                  " ('d1','000338','真实年报','periodic_report','2026-03-01',240,NULL,NULL,0)")
     conn.commit()
     conn.close()

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN" data-fs="m">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepRead · 证据驱动投研工作台</title>
+<link rel="stylesheet" href="css/main.css">
+<script defer src="vendor/echarts.min.js"></script>
+<script defer src="vendor/lucide.min.js"></script>
+<script defer src="vendor/marked.min.js"></script>
+<script defer src="vendor/purify.min.js"></script>
+<script defer type="module" src="js/main.js"></script>
+</head>
+<body>
+
+<!-- 登录层 -->
+<div id="loginMask" hidden>
+  <form class="login-card" id="loginForm">
+    <h2><span class="logo">DR</span> DeepRead</h2>
+    <div class="sub" data-i18n="loginSub">证据驱动的 A 股投研工作台</div>
+    <input id="loginUser" autocomplete="username" placeholder="账号">
+    <input id="loginPass" type="password" autocomplete="current-password" placeholder="密码">
+    <button class="btn" type="submit" data-i18n="loginBtn">登 录</button>
+    <div class="err" id="loginErr"></div>
+  </form>
+</div>
+
+<!-- 应用外壳 -->
+<div class="shell" id="appShell" hidden>
+  <aside id="sidebar">
+    <div class="brand">
+      <span class="logo">DR</span>
+      <div>
+        <div class="name">DeepRead</div>
+        <div class="ver mono">v2.1</div>
+      </div>
+    </div>
+    <nav class="nav" id="mainNav"></nav>
+    <div class="side-foot">
+      <div class="row">
+        <button class="icon-btn" id="themeBtn" title="主题"><i data-lucide="sun-moon"></i><span class="lbl" data-i18n="theme">主题</span></button>
+        <button class="icon-btn" id="langBtn" title="Language"><i data-lucide="languages"></i><span class="lbl" id="langLabel">中文</span></button>
+      </div>
+      <div class="row">
+        <button class="icon-btn" id="fsBtn" title="字号"><i data-lucide="a-large-small"></i><span class="lbl" data-i18n="fontSize">字号</span></button>
+        <button class="icon-btn" id="collapseBtn" title="收起导航"><i data-lucide="panel-left-close"></i></button>
+      </div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header id="topbar">
+      <button class="icon-btn" id="mobileNav" style="display:none"><i data-lucide="menu"></i></button>
+      <div class="crumb" id="crumb"></div>
+      <div class="gsearch">
+        <i data-lucide="search"></i>
+        <input id="globalSearchInput" data-i18n-ph="searchPh" placeholder="搜索公司 / 代码 / 报告 / 承诺…">
+        <div class="gs-results" id="gsResults"></div>
+      </div>
+      <div class="topbar-right">
+        <button class="btn teal sm" id="newResearchBtn"><i data-lucide="plus"></i><span data-i18n="newResearch">新建研究</span></button>
+        <span class="tag" id="quotaTag" hidden></span>
+        <button class="icon-btn" id="logoutBtn" title="登出"><i data-lucide="log-out"></i></button>
+      </div>
+    </header>
+    <main id="view"></main>
+  </div>
+</div>
+
+<div id="toasts"></div>
+<div id="modalRoot"></div>
+</body>
+</html>

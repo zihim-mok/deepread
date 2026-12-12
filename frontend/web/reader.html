@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN" data-fs="m">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepRead Reader</title>
+<link rel="stylesheet" href="css/main.css">
+<style>
+  body { overflow: hidden; }
+</style>
+<script defer src="vendor/pdf.min.js"></script>
+<script defer src="vendor/lucide.min.js"></script>
+<script defer src="vendor/marked.min.js"></script>
+<script defer src="vendor/purify.min.js"></script>
+<script defer type="module" src="js/reader.js"></script>
+</head>
+<body>
+<div class="reader-shell" id="readerShell">
+  <aside class="reader-left" id="readerLeft">
+    <div style="padding:12px 14px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center">
+      <a href="/#docs" title="返回工作台" style="display:flex"><i data-lucide="arrow-left"></i></a>
+      <b style="font-size:.9rem">DeepRead Reader</b>
+    </div>
+    <div class="rsec" id="docSelector"><h4><i data-lucide="library"></i> 同公司文档</h4><div id="docList"></div></div>
+    <div class="rsec" id="searchSec">
+      <h4><i data-lucide="search"></i> 全文检索</h4>
+      <div style="display:flex;gap:6px">
+        <input id="rdSearch" placeholder="≥2字，支持中文子串" style="flex:1;padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text);font-size:.82rem">
+        <button class="btn teal sm" id="rdSearchBtn"><i data-lucide="search"></i></button>
+      </div>
+      <div id="rdResults" style="margin-top:8px"></div>
+    </div>
+    <div class="rsec" id="thumbSec" style="flex:1">
+      <h4><i data-lucide="images"></i> 页面缩略图</h4>
+      <div id="rdThumbs" style="display:flex;flex-direction:column;gap:8px"></div>
+    </div>
+  </aside>
+
+  <main class="reader-center" id="readerCenter">
+    <div class="reader-toolbar" id="rdToolbar">
+      <span class="doc-title" id="rdTitle">…</span>
+      <span class="doc-meta" id="rdMeta"></span>
+      <span style="margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <button class="icon-btn" id="pgPrev" title="上一页"><i data-lucide="chevron-up"></i></button>
+        <span class="mono" style="font-size:.82rem"><span id="pgCur">1</span>/<span id="pgTotal">?</span></span>
+        <button class="icon-btn" id="pgNext" title="下一页"><i data-lucide="chevron-down"></i></button>
+        <input id="pgJump" type="number" min="1" placeholder="页" style="width:56px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text);font-size:.8rem">
+        <button class="icon-btn" id="zoomOut"><i data-lucide="zoom-out"></i></button>
+        <button class="icon-btn" id="zoomIn"><i data-lucide="zoom-in"></i></button>
+        <button class="icon-btn" id="zoomFit" title="适应宽度"><i data-lucide="move-horizontal"></i></button>
+        <button class="icon-btn" id="rdFull" title="全屏"><i data-lucide="maximize"></i></button>
+        <button class="icon-btn" id="rdDownload" title="下载 PDF"><i data-lucide="download"></i></button>
+        <button class="icon-btn" id="rdSrc" title="官方原文" hidden><i data-lucide="external-link"></i></button>
+      </span>
+    </div>
+    <div id="pdfContainer" style="padding:12px 0 60px"></div>
+    <div id="rdEmpty" style="display:none;place-items:center;height:60vh">
+      <div class="empty"><i data-lucide="file-question"></i>
+        <div>PDF 未缓存</div>
+        <button class="btn teal" id="rdFetch" style="margin-top:10px">获取 PDF（不消耗 AI 额度）</button>
+      </div>
+    </div>
+  </main>
+
+  <aside class="reader-right" id="readerRight">
+    <div class="rsec"><h4><i data-lucide="info"></i> 文档信息</h4><div id="rdInfo" style="font-size:.8rem;color:var(--text-2);line-height:1.7"></div></div>
+    <div class="rsec" id="rdSummarySec" hidden><h4><i data-lucide="align-left"></i> 摘要</h4><div id="rdSummary" style="font-size:.84rem"></div></div>
+    <div class="rsec"><h4><i data-lucide="table-2"></i> 结构化抽取</h4><div id="rdExtract"></div></div>
+    <div class="rsec"><h4><i data-lucide="shield-check"></i> 承诺引用</h4><div id="rdPromises"></div></div>
+    <div class="rsec" style="display:flex;flex-direction:column">
+      <h4><i data-lucide="sparkles"></i> 文档问答</h4>
+      <div id="rdChatLog" style="flex:1;overflow-y:auto;max-height:340px;font-size:.82rem"></div>
+      <div style="display:flex;gap:6px;margin-top:8px">
+        <input id="rdChatInput" placeholder="针对本文档提问…" style="flex:1;padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text);font-size:.82rem">
+        <button class="btn teal sm" id="rdChatSend"><i data-lucide="send-horizontal"></i></button>
+      </div>
+    </div>
+  </aside>
+</div>
+</body>
+</html>

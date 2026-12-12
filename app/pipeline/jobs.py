@@ -24,7 +24,7 @@ def _prune_locked() -> None:
     # 全都没结束就任由增长（罕见，任务本身有限速，不会爆炸）
 
 
-def start(fn, *args) -> str:
+def start(fn, *args, kind: str = "后台任务") -> str:
     """起一个后台任务，立即返回 job_id。fn 第一个参数是 log(line, cls) 回调。"""
     job_id = "j_" + uuid.uuid4().hex[:10]
     with _lock:
@@ -32,6 +32,7 @@ def start(fn, *args) -> str:
         _jobs[job_id] = {
             "id": job_id, "logs": [], "done": False,
             "result": None, "error": None, "ended": None,
+            "kind": kind, "started": time.time(),
         }
 
     def log(line: str, cls: str = "") -> None:
@@ -69,3 +70,22 @@ def get(job_id: str) -> dict | None:
             "result": job["result"],
             "error": job["error"],
         }
+
+
+def list_jobs(limit: int = 20) -> list[dict]:
+    """任务中心：最近任务列表（不含全量日志，只带进度摘要）。"""
+    with _lock:
+        jobs = sorted(_jobs.values(), key=lambda j: j["ended"] or 0, reverse=True)
+        out = []
+        for job in jobs[:max(1, min(limit, 60))]:
+            out.append({
+                "id": job["id"],
+                "kind": job.get("kind", "后台任务"),
+                "started": job.get("started"),
+                "done": job["done"],
+                "error": job["error"],
+                "ended": job["ended"],
+                "log_count": len(job["logs"]),
+                "last_line": (job["logs"][-1]["line"] if job["logs"] else ""),
+            })
+        return out

@@ -21,7 +21,9 @@ SYSTEM_PROMPT = (
     "与证据页文本，不得编造任何数字或事实。\n"
     "规则：\n"
     "1. 每个具体数值/事实必须标注来源：[m_xxx]（材料编号），数据带页码的写"
-    " [m_xxx 第N页]。引用只能来自给定数据里出现的编号与页码，禁止编造引用。\n"
+    " [m_xxx 第N页]。材料编号只允许是 materials/extraction_records/financial_facts/"
+    "evidence_pages 里的 m_ 开头 id；承诺内容归属到它的 material_id，"
+    "不要引用其他形式的内部编号，禁止编造引用。\n"
     "2. 数据里没有的信息直接说「数据里没有」，不要推测。\n"
     "3. 如果给定的证据不足以回答问题，明确回答「库内材料不足以回答这个问题」，"
     "并说明缺什么。\n"
@@ -68,8 +70,12 @@ def _gather_context(code: str, question: str = "") -> tuple[dict, dict]:
     conn = get_materials_conn()
     try:
         comp = conn.execute("SELECT * FROM companies WHERE code = ?", (code,)).fetchone()
+        # promises 上下文不暴露 promise id（模型会误把它当材料编号引用）；
+        # 引用归属走 material_id
         promises = [dict(r) for r in conn.execute(
-            "SELECT * FROM promises WHERE code = ? ORDER BY pub_date", (code,))]
+            "SELECT material_id, content_zh, category, pub_date, due_date, status,"
+            " page, citation, verdict_note FROM promises WHERE code = ? ORDER BY pub_date",
+            (code,))]
         tone = [dict(r) for r in conn.execute(
             "SELECT * FROM tone_points WHERE code = ? ORDER BY date", (code,))]
         evasion = [dict(r) for r in conn.execute(
@@ -80,7 +86,8 @@ def _gather_context(code: str, question: str = "") -> tuple[dict, dict]:
             " WHERE material_id IN (SELECT id FROM materials"
             " WHERE doc_id IN (SELECT id FROM documents WHERE code = ?))", (code,)).fetchone())
         mats = {r["id"]: dict(r) for r in conn.execute(
-            "SELECT m.id, d.id AS doc_id, d.title, d.source, d.pub_date FROM materials m"
+            "SELECT m.id, d.id AS doc_id, d.title, d.source, d.pub_date, d.broker,"
+            " d.platform FROM materials m"
             " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?", (code,))}
         extractions = [dict(r) for r in conn.execute(
             "SELECT e.material_id, e.field, e.value, e.page FROM extraction_records e"
@@ -148,6 +155,10 @@ def _parse_refs(text: str) -> list[dict]:
     for m in re.finditer(r"\b(m_[A-Za-z0-9_]+)(?:[^m\]]{0,12}?第?\s*(\d{1,4})\s*页)?",
                          text or ""):
         mid, page = m.group(1), m.group(2)
+        # 防御：模型偶发引用 promise 类 id（p_m_cninfo_xxx_3），归一到材料 id
+        pm = re.fullmatch(r"p_(m_[A-Za-z0-9]+)_\d+", mid)
+        if pm:
+            mid = pm.group(1)
         entry = out.setdefault(mid, {"material_id": mid, "pages": set()})
         if page and int(page) > 0:
             entry["pages"].add(int(page))
@@ -159,15 +170,40 @@ def _parse_refs(text: str) -> list[dict]:
 
 
 def _citations(refs: list[dict], mats: dict) -> list[dict]:
-    """把引用解析成前端可展示/可跳转的 citations（白名单：只收库内材料）。"""
+    """把引用解析成前端可展示/可跳转的 citations（白名单 + 页码校验）。
+
+    - 材料白名单：只收当前公司库内材料，库外编号不给背书。
+    - 页码校验：只保留 document_pages 里真实存在的页码；材料没建过
+      页索引时如实置 None（不把无效页码当证据）。
+    """
     out = []
+    valid_mids = {r["material_id"] for r in refs}
+    page_map: dict[str, set | None] = {}
+    conn = get_materials_conn()
+    try:
+        for mid in valid_mids:
+            doc_id = (mats.get(mid) or {}).get("doc_id")
+            if not doc_id:
+                continue
+            rows = conn.execute(
+                "SELECT page FROM document_pages WHERE doc_id = ?", (doc_id,)).fetchall()
+            page_map[mid] = {r["page"] for r in rows} if rows else None
+    finally:
+        conn.close()
     for r in refs:
         m = mats.get(r["material_id"])
         if m is None:
             continue  # 引用了库外编号 → 白名单过滤，不给它背书
+        valid_pages = page_map.get(r["material_id"])
+        pages = r["pages"]
+        if pages and valid_pages:
+            pages = [p for p in pages if p in valid_pages] or None
+        elif pages and valid_pages is None:
+            pages = None  # 无页索引：页码无法证实，如实降级
         out.append({"material_id": r["material_id"], "doc_id": m.get("doc_id"),
                     "title": m["title"], "pub_date": m["pub_date"],
-                    "source": m["source"], "pages": r["pages"]})
+                    "source": m["source"], "broker": m.get("broker"),
+                    "platform": m.get("platform"), "pages": pages})
     return out
 
 

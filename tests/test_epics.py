@@ -19,7 +19,8 @@ def _setup_company(code: str = "000338") -> None:
     try:
         conn.execute("INSERT OR IGNORE INTO companies VALUES"
                      f" ('{code}','测试公司','TestCo','测试','Test',NULL)")
-        conn.execute("INSERT OR IGNORE INTO documents VALUES"
+        conn.execute("INSERT OR IGNORE INTO documents (id, code, title, source,"
+                     " pub_date, pages, read_pages, pdf_path, ocr_used) VALUES"
                      f" ('d_t1','{code}','测试年报','periodic_report','2026-03-01',10,NULL,NULL,0)")
         conn.execute("INSERT OR IGNORE INTO materials VALUES"
                      f" ('m_t1','d_t1','done',100,'2026-12-01T10:00:00')")

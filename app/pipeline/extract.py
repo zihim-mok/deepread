@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime
 import io
 import json
+import pathlib
 import re
 
 from pypdf import PdfReader
@@ -61,6 +62,12 @@ PERIODIC_PROMPT = (
     ' "promises": [{{"content": "承诺内容一句话", "category": "capacity/revenue/overseas/other",'
     ' "due_date": "期限或null", "citation": "原文逐字引用(≤60字)", "page": 页码}}],'
     ' "fields": [{{"field": "字段名(英文)", "value": "原文数值", "page": 页码}}]}}\n'
+    "财务字段纪律（严格遵守）：\n"
+    "1. 只取「主要会计数据」表格里的数值，禁止取管理层讨论文字段落里的数字；\n"
+    "2. 归母净利润用 net_profit，扣非归母净利润用 net_profit_deducted，不要混；\n"
+    "3. revenue 只取利润表/会计数据表的营业收入（年报/中报即累计值），"
+    "不要取同比增速（增速是百分数，不属于金额字段）；\n"
+    "4. 每个数值只报一次，本期值优先；page 填该数值所在页。\n"
     "注意：只有公司明确做出的承诺/计划/目标才算 promise（如分红规划、增持计划、"
     "产能目标、回购方案）；对行业的主观判断不算。\n\n{text}"
 )
@@ -383,39 +390,80 @@ def store_pages(material_id: str, pdf_path) -> int:
     return n
 
 
-def search_pages(query: str, code: str | None = None, limit: int = 8) -> list[dict]:
+_FTS_STOPWORDS = {"的", "了", "在", "是", "和", "与", "及", "对", "把", "被", "有", "无",
+                  "哪些", "什么", "怎么", "如何", "多少", "请", "请问", "公司", "报告",
+                  "情况", "方面", "进行", "以及", "还是", "或者", "关于", "其中",
+                  "the", "and", "for", "what", "which", "how", "are", "with"}
+
+
+def _fts_terms(query: str) -> list[str]:
+    """从自然语言问题提取检索词：按标点/空白切分 + 停用词过滤。
+
+    trigram tokenizer 要求词元 ≥3 字符才有意义；过短的整体查询降级 LIKE。
+    """
+    raw = re.split(r"[\s，。；、？！?!,.:：;（）()\[\]【】\"'“”·]+", query.strip())
+    terms: list[str] = []
+    for t in raw:
+        t = t.strip()
+        if not t or t.lower() in _FTS_STOPWORDS:
+            continue
+        if len(t) >= 3:  # 长词元直接用；「海外收入占比」这类整短语比切碎更好
+            terms.append(t)
+        elif len(t) == 2:
+            terms.append(t)
+    # 去重保序；长词优先（短语命中比单字命中相关）
+    seen = set()
+    return [t for t in sorted(terms, key=len, reverse=True)
+            if not (t in seen or seen.add(t))]
+
+
+def search_pages(query: str, code: str | None = None, limit: int = 8,
+                 doc_id: str | None = None) -> list[dict]:
     """FTS5 全文检索（trigram：中文 ≥3 字子串），返回
     [{doc_id, material_id, title, pub_date, page, snippet}]。
 
-    trigram 要求 query ≥3 字符；更短的查询降级 LIKE 扫描。
-    FTS 语法错误时返回空列表（检索失败不算硬错误）。
+    自然语言问题先做关键词提取（_fts_terms），多词 OR 提召回、
+    按 bm25 rank 排相关性；单文档检索用 doc_id 过滤（不是先公司再过滤，
+    避免同公司多文档互相挤占限额）。trigram 无效或语法错误时降级 LIKE。
     """
     q = query.strip()
     if not q:
         return []
+    terms = _fts_terms(q)
+    if not terms:
+        terms = [q]
     conn = get_materials_conn()
     try:
-        base = ("SELECT {fields} FROM {src}"
+        base = ("SELECT {fields}"
+                " FROM {src} s"
                 " JOIN documents d ON d.id = s.doc_id"
                 " LEFT JOIN materials m ON m.doc_id = d.id")
-        if len(q) >= 3:
+        long_terms = [t for t in terms if len(t) >= 3]
+        if long_terms:
             fields = ("s.doc_id, s.page,"
                       " snippet(document_pages_fts, 2, '【', '】', '…', 24) AS snippet,"
+                      " bm25(document_pages_fts) AS rank,"
                       " d.title, d.pub_date, d.code, m.id AS material_id")
-            sql = base.format(fields=fields, src="document_pages_fts s")
+            sql = base.format(fields=fields, src="document_pages_fts")
+            # 引号包裹防 FTS 语法注入（AND/OR/NEAR 等被当字面量）
+            match = " OR ".join('"' + t.replace('"', '""') + '"' for t in long_terms)
             sql += " WHERE document_pages_fts MATCH ?"
-            params: list = [q]
+            params: list = [match]
         else:
+            # 短查询（2 字）降级 LIKE
             fields = ("s.doc_id, s.page, substr(s.text, 1, 120) AS snippet,"
-                      " d.title, d.pub_date, d.code, m.id AS material_id")
-            sql = base.format(fields=fields, src="document_pages s")
+                      " 0 AS rank, d.title, d.pub_date, d.code, m.id AS material_id")
+            sql = base.format(fields=fields, src="document_pages")
             sql += " WHERE s.text LIKE ? ESCAPE '\\'"
             params = ["%" + q.replace("\\", "\\\\").replace("%", "\\%")
                           .replace("_", "\\_") + "%"]
         if code:
             sql += " AND d.code = ?"
             params.append(code)
-        sql += " ORDER BY s.doc_id, s.page LIMIT ?"
+        if doc_id:
+            sql += " AND s.doc_id = ?"
+            params.append(doc_id)
+        sql += " ORDER BY rank, s.page LIMIT ?"
         params.append(max(1, min(limit, 30)))
         try:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -425,12 +473,49 @@ def search_pages(query: str, code: str | None = None, limit: int = 8) -> list[di
         conn.close()
 
 
+def ensure_pages(doc_id: str) -> dict:
+    """免 LLM 全文索引补建：对已缓存 PDF 的文档提取全部页文本并建 FTS。
+
+    阅读器不依赖深读完成；存量文档一次补建即可全文检索。
+    未下载 PDF 时返回 {"indexed": False, "reason": ...}，不编造。
+    """
+    conn = get_materials_conn()
+    try:
+        row = conn.execute(
+            "SELECT pdf_path, pages FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return {"indexed": False, "reason": "doc not found"}
+    if not row["pdf_path"] or not pathlib.Path(row["pdf_path"]).exists():
+        return {"indexed": False, "reason": "pdf 未下载"}
+    n, texts = _extract_page_texts(pathlib.Path(row["pdf_path"]), keep_full=True)
+    conn = get_materials_conn()
+    try:
+        conn.execute("DELETE FROM document_pages WHERE doc_id = ?", (doc_id,))
+        conn.execute("DELETE FROM document_pages_fts WHERE doc_id = ?", (doc_id,))
+        conn.executemany(
+            "INSERT INTO document_pages VALUES (?,?,?,?)",
+            [(doc_id, i + 1, t, len(t)) for i, t in enumerate(texts)])
+        conn.executemany(
+            "INSERT INTO document_pages_fts (doc_id, page, text) VALUES (?,?,?)",
+            [(doc_id, i + 1, t) for i, t in enumerate(texts) if t])
+        conn.execute("UPDATE documents SET pages = ? WHERE id = ?", (n, doc_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"indexed": True, "pages": n}
+
+
 # ---- Epic B 财务事实 ----
 
 # 常见财务字段的口径定义（metric_definitions 种子；抽取字段名按此归一）
 METRIC_DEFS = {
     "revenue":       ("营业收入", "元", "利润表·营业收入（合并口径）", None),
     "net_profit":    ("归母净利润", "元", "利润表·归属于母公司股东的净利润", None),
+    "net_profit_deducted": ("扣非归母净利润", "元",
+                            "主要会计数据·归属于母公司股东的扣非净利润",
+                            "归母净利润 扣除非经常性损益"),
     "eps":           ("每股收益", "元/股", "利润表·基本每股收益", "归母净利润 / 总股本"),
     "roe":           ("净资产收益率", "%", "主要会计数据·加权平均净资产收益率", "归母净利润 / 平均净资产"),
     "total_assets":  ("总资产", "元", "资产负债表·资产总计", None),
@@ -440,8 +525,11 @@ METRIC_DEFS = {
     "overseas_ratio": ("海外收入占比", "%", "经营讨论·分地区收入", "境外营业收入/营业收入"),
 }
 
-_FIELD_ALIASES = {  # 模型输出的自由字段名 → 标准指标键
+_FIELD_ALIASES = {  # 模型输出的自由字段名 → 标准指标键（长名优先，防子串误配）
     "revenue": "revenue", "营业收入": "revenue", "operating_revenue": "revenue",
+    "net_profit_deducted": "net_profit_deducted",
+    "扣非归母净利润": "net_profit_deducted", "扣非净利润": "net_profit_deducted",
+    "deducted_net_profit": "net_profit_deducted",
     "net_profit": "net_profit", "归母净利润": "net_profit",
     "attributable_net_profit": "net_profit", "net_profit_attributable": "net_profit",
     "eps": "eps", "每股收益": "eps", "basic_eps": "eps",
@@ -458,7 +546,8 @@ def _norm_metric(field: str) -> str | None:
     f = str(field or "").strip().lower().replace(" ", "_")
     if f in _FIELD_ALIASES:
         return _FIELD_ALIASES[f]
-    for k in _FIELD_ALIASES:
+    # 子串匹配：长键优先（"net_profit_deducted" 不能被 "net_profit" 截胡）
+    for k in sorted(_FIELD_ALIASES, key=len, reverse=True):
         if k and k in f:
             return _FIELD_ALIASES[k]
     return None
@@ -508,6 +597,10 @@ def store_financial_facts(code: str, material_id: str, period: str | None,
         if raw is None:
             continue
         name, unit, caliber, formula = defs[metric]
+        # 类型错配守卫：金额类指标不接受百分比值（同比/比率混入会把口径搞坏，
+        # 如实丢弃——宁缺毋错，不编造换算）
+        if unit not in ("%",) and "%" in raw:
+            continue
         rows.append((code, metric, raw, _parse_number(raw), unit, period,
                      period_type, material_id, _clean_page(f.get("page")),
                      caliber, "not_found", datetime.date.today().isoformat()))

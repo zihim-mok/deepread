@@ -165,6 +165,7 @@ def list_reports(code: str, max_reports: int = 8,
             "org": (r.get("orgSName") or "").strip(),
             "pub_date": pub,
             "rating": (r.get("emRatingName") or "").strip() or None,
+            "author": (r.get("researcher") or "").strip() or None,
         })
     return out
 
