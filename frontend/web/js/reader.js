@@ -170,9 +170,15 @@ async function loadPdf() {
     if (targetPage) setTimeout(() => jumpToPage(targetPage), 400);
   } catch (err) {
     container.innerHTML = "";
-    const status = err?.status || (String(err?.message || "").includes("404") ? 404 : 0);
-    if (status === 404 || String(err?.name).includes("MissingPDF")) {
-      const msg = String(err?.message || "").includes("missing on disk")
+    const em = String(err?.message || err || "");
+    const en = String(err?.name || "");
+    console.warn("[reader] PDF load failed:", en, em.slice(0, 120));
+    // 404 家族：MissingPDFException / "Unexpected response" / 文本里的 404
+    const is404 = en.includes("MissingPDF") || em.includes("404")
+      || em.includes("missing on disk") || em.includes("not downloaded")
+      || (err?.status === 404);
+    if (is404) {
+      const msg = em.includes("missing on disk")
         ? "PDF 缓存丢失（点下方按钮自动恢复）" : "PDF 未缓存（点下方按钮获取）";
       renderEmpty(msg, { showFetch: true });
     } else {

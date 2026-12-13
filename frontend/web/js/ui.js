@@ -11,7 +11,12 @@ export function icons(root = document) {
 }
 
 export function toast(msg, kind = "") {
-  const box = document.getElementById("toasts");
+  let box = document.getElementById("toasts");
+  if (!box) {  // 阅读器等独立页面可能没有预置容器
+    box = document.createElement("div");
+    box.id = "toasts";
+    document.body.appendChild(box);
+  }
   const el = document.createElement("div");
   el.className = "toast " + kind;
   el.textContent = msg;

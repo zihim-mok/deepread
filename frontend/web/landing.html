@@ -69,6 +69,9 @@
     <div class="lp-foot">DeepRead V2.2 · 数据来源：巨潮资讯网 / 东方财富公开接口 · 深读与对话消耗 AI 额度</div>
   </div>
 </div>
-<script>lucide.createIcons();</script>
+<script>
+// lucide.min.js 带 defer，内联脚本执行时它尚未加载——等 load 事件再画图标
+window.addEventListener("load", () => { if (window.lucide) window.lucide.createIcons(); });
+</script>
 </body>
 </html>
