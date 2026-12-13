@@ -1,8 +1,17 @@
 // fin.js：财务事实的确定性处理 —— 单位换算、期间口径、同比。
 // 原则：只信 value_raw + unit；口径不明/单位未知的数据不进图表、不参与同比。
+// V2.2 修复：EPS 等每股指标单位是"元/股"，不做亿元换算（原逻辑把它当
+// 普通金额指标会错误除以 1e8）；parseRawNum 已按万/亿展开为基础数值，
+// toYi 不再重复乘单位词（双换算风险）。
 import { t } from "./i18n.js";
 
+// 每股/比率类指标：金额轴换算不适用，保留原值（元/股、%等）
+const PER_SHARE_METRICS = new Set(["eps", "bps", "dps"]);
+const RATIO_METRICS = new Set(["roe", "gross_margin", "net_margin",
+  "debt_ratio", "pe", "pb", "ps", "dividend_yield"]);
+
 // 从 value_raw 提取数值（支持 "1,234.56"、"1234万元"、"12.3亿" 等）
+// 返回基础数值（元），已含万/亿倍数展开。
 export function parseRawNum(raw) {
   if (raw === null || raw === undefined) return null;
   let s = String(raw).replace(/[,，\s]/g, "");
@@ -10,12 +19,14 @@ export function parseRawNum(raw) {
   if (/亿/.test(s)) { mult = 1e8; s = s.replace(/亿/g, ""); }
   else if (/万/.test(s)) { mult = 1e4; s = s.replace(/万/g, ""); }
   else if (/千/.test(s)) { mult = 1e3; s = s.replace(/千/g, ""); }
-  s = s.replace(/[元人民币元]/g, "");
+  s = s.replace(/[元人民币]/g, "");
   const m = s.match(/-?\d+(\.\d+)?/);
   return m ? parseFloat(m[0]) * mult : null;
 }
 
-// 单位换算到亿元；单位未知返回 null（不猜）
+// 单位换算到亿元；单位未知返回 null（不猜）。
+// V2.2：valueNum 语义是"基础数值（元）"——unit 与倍数词冲突时以
+// 显式 unit 为准做纯换算，不再叠加倍数（parseRawNum 已展开）。
 export function toYi(valueNum, unit) {
   if (valueNum === null || valueNum === undefined) return null;
   const u = String(unit || "").trim();
@@ -25,7 +36,7 @@ export function toYi(valueNum, unit) {
   if (u === "元") return valueNum / 1e8;
   if (u === "千元") return valueNum / 1e5;
   if (u === "百万元") return valueNum / 100;
-  if (u === "%") return null;          // 百分比指标不走金额轴
+  if (u === "%" || u === "元/股" || u.includes("股")) return null; // 非金额轴指标
   return null;                          // 未知单位：如实排除
 }
 
@@ -36,9 +47,10 @@ const METRIC_META = {
   ocf: { key: "kOCF", pct: false },
   roe: { key: "kROE", pct: true },
   gross_margin: { key: "毛利率", pct: true },
+  net_margin: { key: "净利率", pct: true },
   total_assets: { key: "总资产", pct: false },
   net_assets: { key: "归母净资产", pct: false },
-  eps: { key: "每股收益", pct: false },
+  eps: { key: "每股收益", pct: false, perShare: true },
 };
 
 export function metricLabel(metric) {
@@ -63,7 +75,15 @@ export function buildFinModel(facts) {
     if (f.status === "mismatch") continue;        // 审计不符的不当已确认数据
     if (!f.period) continue;                       // 无报告期不进期间序列
     const num = f.value_num !== null ? f.value_num : parseRawNum(f.value_raw);
-    const yi = metricIsPct(f.metric) ? num : toYi(num, f.unit);
+    // V2.2：每股/比率指标保留原值（元/股、%），金额指标才做亿元换算；
+    // 未经确认的数据不视作可靠（not_found 状态标注保留但不入图表）
+    let yi;
+    if (metricIsPct(f.metric) || isPerShare(f.metric)) {
+      yi = num;
+    } else {
+      yi = toYi(num, f.unit);
+    }
+    if (f.status === "not_found") { yi = null; }  // 无法核对：不进图表
     periods.add(f.period);
     (metrics[f.metric] ||= []).push({
       period: f.period, period_type: f.period_type || guessType(f.period),
@@ -87,6 +107,10 @@ export function buildFinModel(facts) {
   }
   const periodList = [...periods].sort();
   return { periods: periodList, metrics };
+}
+
+export function isPerShare(metric) {
+  return PER_SHARE_METRICS.has(metric) || !!(METRIC_META[metric] || {}).perShare;
 }
 
 /** 图表/同比取值：同期间歧义时返回 null（宁缺毋错） */
