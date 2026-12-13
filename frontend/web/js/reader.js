@@ -23,11 +23,11 @@ async function boot() {
   icons();
   if (!docId) { renderEmpty("缺少 doc 参数（?doc=d_xxx）"); return; }
   try {
-    await api.get("/api/companies"); // 认证检查
+    await api.get("/api/auth/check"); // 认证检查（真实校验，不再无条件 ok）
   } catch {
-    // 登录后回来
+    // 登录后回来（登录成功由 index.html 恢复该地址）
     sessionStorage.setItem("dr_reader_return", location.href);
-    location.href = "/#docs";
+    location.href = "/index.html#docs";
     return;
   }
   const pagesData = await api.get(`/api/doc/${docId}/pages`).catch(() => null);
@@ -48,11 +48,21 @@ async function findCompanyMaterials() {
   } catch { return []; }
 }
 
-function renderEmpty(msg) {
+function renderEmpty(msg, { showFetch = false } = {}) {
+  // V2.2 修复：不再覆盖整个 .empty 节点（那会删掉 #rdFetch 按钮），
+  // 消息写入独立 span，按钮常驻 DOM，按需显示。
   document.getElementById("pdfContainer").style.display = "none";
   const el = document.getElementById("rdEmpty");
+  const msgEl = el.querySelector(".empty-msg");
+  if (msgEl) msgEl.textContent = msg;
+  const btn = el.querySelector("#rdFetch");
+  if (btn) {
+    btn.hidden = !showFetch;
+    btn.disabled = false;
+    btn.textContent = "获取 PDF（不消耗 AI 额度）";
+    btn.onclick = fetchPdf;
+  }
   el.style.display = "grid";
-  el.querySelector(".empty").innerHTML = `<i data-lucide="file-question"></i><div>${esc(msg)}</div>`;
   icons();
 }
 
@@ -146,20 +156,25 @@ async function loadPdf() {
   const container = document.getElementById("pdfContainer");
   container.innerHTML = '<div class="skeleton" style="height:70vh;margin:20px"></div>';
   try {
-    const task = pdfjsLib.getDocument({ url: `/api/doc/${docId}/pdf` });
+    const task = pdfjsLib.getDocument({
+      url: `/api/doc/${docId}/pdf`,
+      // 同源请求自动带认证 Cookie；禁用 Range 分段以防网关/代理下 206 行为异常
+      disableRange: true, disableAutoFetch: false,
+    });
     pdfDoc = await task.promise;
     totalPages = pdfDoc.numPages;
     document.getElementById("pgTotal").textContent = totalPages;
     container.innerHTML = "";
     buildPages();
+    renderThumbs();
     if (targetPage) setTimeout(() => jumpToPage(targetPage), 400);
   } catch (err) {
     container.innerHTML = "";
     const status = err?.status || (String(err?.message || "").includes("404") ? 404 : 0);
     if (status === 404 || String(err?.name).includes("MissingPDF")) {
-      renderEmpty("PDF 未缓存（点下方按钮获取）");
-      document.getElementById("rdEmpty").querySelector("#rdFetch").onclick = fetchPdf;
-      document.getElementById("rdEmpty").style.display = "grid";
+      const msg = String(err?.message || "").includes("missing on disk")
+        ? "PDF 缓存丢失（点下方按钮自动恢复）" : "PDF 未缓存（点下方按钮获取）";
+      renderEmpty(msg, { showFetch: true });
     } else {
       renderEmpty("PDF 加载失败: " + (err.message || err));
     }
@@ -170,15 +185,22 @@ async function fetchPdf() {
   const btn = document.getElementById("rdFetch");
   btn.disabled = true; btn.textContent = "获取中…";
   try {
-    await api.post(`/api/doc/${docId}/fetch`);
-    toast("✓ PDF 已缓存");
+    const r = await api.post(`/api/doc/${docId}/fetch`);
+    toast(r.indexed ? "✓ PDF 已缓存并建全文索引" : "✓ PDF 已缓存");
     document.getElementById("rdEmpty").style.display = "none";
     document.getElementById("pdfContainer").style.display = "block";
     await loadPdf();
-    renderThumbs();
   } catch (err) {
-    toast("获取失败: " + err.message, "err");
-    btn.disabled = false; btn.textContent = "获取 PDF（不消耗 AI 额度）";
+    // 后端错误分类（auth_failed/upstream_error/network_error/corrupted）→ 对应提示
+    const etype = err.errorType || "";
+    const hint = {
+      auth_failed: "上游需要授权（可能被限流），稍后重试",
+      network_error: "网络异常，请重试",
+      corrupted: "上游文件异常，重试或换一份材料",
+      not_found: "文档不存在",
+    }[etype] || "";
+    toast("获取失败: " + (hint || err.message), "err");
+    btn.disabled = false; btn.textContent = "重试获取 PDF";
   }
 }
 

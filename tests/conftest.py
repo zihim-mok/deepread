@@ -11,6 +11,8 @@ import tempfile
 
 _TMP_DATA = pathlib.Path(tempfile.mkdtemp(prefix="deepread_test_"))
 os.environ["DEEPREAD_DATA_DIR"] = str(_TMP_DATA)
+# PDF 存储同样隔离到临时目录（docstore 在导入时读该环境变量）
+os.environ["PDF_STORE_DIR"] = str(_TMP_DATA / "downloads")
 # 测试凭据（.env 的 load_dotenv 默认不覆盖已存在变量）
 os.environ.setdefault("AUTH_USER", "tuser")
 os.environ.setdefault("AUTH_PASS", "tpass")

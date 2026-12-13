@@ -47,12 +47,12 @@ function showApp() {
   init();
 }
 
-// 登录检查：直接调一个受保护接口
+// 登录检查：真实校验（/api/auth/check 会验服务端会话有效性）
 async function boot() {
   applyStaticI18n(document);
   bindChrome();
   try {
-    await api.get("/api/companies");
+    await api.get("/api/auth/check");
     showApp();
   } catch {
     showLogin();
@@ -69,8 +69,11 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
     await login(document.getElementById("loginUser").value.trim(),
                 document.getElementById("loginPass").value);
     showApp();
+    // V2.2：登录失效前的页面（如阅读器具体文档+页码）恢复
+    const ret = sessionStorage.getItem("dr_reader_return");
+    if (ret) { sessionStorage.removeItem("dr_reader_return"); location.href = ret; return; }
   } catch (ex) {
-    err.textContent = t("loginErr");
+    err.textContent = ex.message === "too many attempts" ? t("loginErr") : t("loginErr");
   }
 });
 

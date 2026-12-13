@@ -1,8 +1,11 @@
-"""非破坏性数据库迁移：V2.1 来源信息贯穿（发布机构/原始链接/采集平台等）。
+"""非破坏性数据库迁移。
+
+V2.1：来源信息贯穿（发布机构/原始链接/采集平台等）。
+V2.2 阶段1：文档状态机列（doc_status/pdf_size/pdf_hash/downloaded_at）。
 
 幂等：启动时检查列是否存在，缺失才 ALTER TABLE ADD COLUMN。
-旧数据列值为 NULL（真实回填由 backfill_sources 完成，无法确认时
-展示层显示「机构未识别」，数据库不编造）。
+旧数据列值为 NULL（真实回填由 backfill_sources / docstore.migrate_legacy_paths
+完成，无法确认时展示层显示"机构未识别"，数据库不编造）。
 """
 from __future__ import annotations
 
@@ -18,6 +21,11 @@ _NEW_COLUMNS = [
     ("documents", "platform", "TEXT"),        # 采集平台：东方财富 / 巨潮资讯网
     ("documents", "author", "TEXT"),          # 分析师（来源确实提供时才填）
     ("documents", "report_period", "TEXT"),   # 财务报告期 YYYY-12-31 等
+    # V2.2 阶段1：文档状态机（docstore.py 状态常量）
+    ("documents", "doc_status", "TEXT"),      # registered/pending_download/downloading/pdf_ready/indexed/analyzed/*_failed
+    ("documents", "pdf_size", "INTEGER"),     # 缓存文件字节数
+    ("documents", "pdf_hash", "TEXT"),        # sha256 前 32 位（去重/完整性）
+    ("documents", "downloaded_at", "TEXT"),   # 最近一次 PDF 落盘时间
 ]
 
 

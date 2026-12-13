@@ -94,16 +94,22 @@ def list_periodic_reports(code: str, max_reports: int = 2,
     return out
 
 
-def download_pdf(announce_id: str) -> Path:
-    """下载定期报告 PDF 到 downloads/（announce_id 兼容 m_cninfo_xxx 前缀）。"""
+def download_pdf(announce_id: str, adjunct: str | None = None,
+                 doc_id: str | None = None) -> Path:
+    """下载定期报告 PDF 到 downloads/，返回本地路径。
+
+    adjunct 恢复链路（V2.2 阶段1）：调用方传入的 adjunct（通常来自
+    documents.pdf_url 反解）优先；其次本地映射缓存；最后重新拉公告列表反查。
+    """
     aid = announce_id[7:] if announce_id.startswith("cninfo_") else announce_id
     DOWNLOADS.mkdir(exist_ok=True)
-    # adjunct 路径必须从公告列表反查：先查本地缓存，无则按 id 拼常见路径失败时报错
-    cached = _adjunct_from_cache(aid)
+    cached = adjunct or _adjunct_from_cache(aid)
     if not cached:
-        raise RuntimeError(f"未找到公告 {aid} 的 PDF 路径，请重新运行研究以刷新列表")
+        cached = _adjunct_from_listing(aid, doc_id)
+    if not cached:
+        raise RuntimeError(f"未找到公告 {aid} 的 PDF 路径（映射缺失且列表反查失败）")
     dest = DOWNLOADS / f"cninfo_{aid}.pdf"
-    if dest.exists() and dest.stat().st_size > 10_000:
+    if dest.exists() and dest.stat().st_size > 10_000 and dest.read_bytes()[:5] == b"%PDF-":
         return dest
     body = None
     last_err = ""
@@ -131,16 +137,41 @@ def download_pdf(announce_id: str) -> Path:
 
 
 def _adjunct_from_cache(aid: str) -> str | None:
-    """从数据库 documents.pdf_path 之外，按 downloads 缓存与最近列表匹配 adjunct。
-
-    这里简化：研报列表落库时把 adjunct 记入 documents.pdf_path 为空、
-    以 announce_id 反查由调用方传入列表缓存。实现上直接扫描最近一次列表查询
-    保存的 adjunct 映射文件。
-    """
+    """按 downloads 缓存的 adjunct 映射文件反查。"""
     map_file = DOWNLOADS / "cninfo_adjunct_map.json"
     if map_file.exists():
         mapping = json.loads(map_file.read_text(encoding="utf-8"))
         return mapping.get(aid)
+    return None
+
+
+def _adjunct_from_listing(aid: str, doc_id: str | None = None) -> str | None:
+    """映射缺失时的兜底：重新拉公告列表按 announce_id 反查 adjunct。
+
+    需要 code 才能查列表——doc_id 里只有 announce_id，因此从数据库
+    documents.pdf_url（注册时写入的 static.cninfo.com.cn 完整链接）之外，
+    再借助 companies：按 doc_id 反查 code。
+    """
+    if not doc_id:
+        return None
+    try:
+        from app.db.connection import get_materials_conn
+        conn = get_materials_conn()
+        try:
+            row = conn.execute(
+                "SELECT code, title FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return None
+        year_begin = "2020-01-01"  # 宽窗口反查
+        reports = list_periodic_reports(row["code"], max_reports=40,
+                                        begin=year_begin)
+        for r in reports:
+            if r["announce_id"] == aid:
+                return r.get("adjunct")
+    except Exception:
+        return None
     return None
 
 

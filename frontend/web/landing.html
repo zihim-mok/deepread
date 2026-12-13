@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN" data-fs="m">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepRead — 证据驱动的 A 股投研平台</title>
+<link rel="stylesheet" href="css/main.css">
+<script defer src="vendor/lucide.min.js"></script>
+<style>
+  .lp-hero { min-height: 100vh; display: grid; place-items: center;
+    background:
+      radial-gradient(1200px 500px at 20% -10%, color-mix(in srgb, var(--accent) 14%, transparent), transparent),
+      radial-gradient(900px 400px at 90% 110%, color-mix(in srgb, var(--gold) 10%, transparent), transparent);
+    padding: 48px 20px; }
+  .lp-card { max-width: 880px; width: 100%; }
+  .lp-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 26px; }
+  .lp-brand .logo { width: 44px; height: 44px; border-radius: 12px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    display: grid; place-items: center; color: #fff; }
+  .lp-brand h1 { font-size: 1.7rem; letter-spacing: .02em; }
+  .lp-tag { font-size: 1.05rem; color: var(--text-2); line-height: 1.8; max-width: 640px; }
+  .lp-features { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 14px; margin: 34px 0; }
+  .lp-feat { background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 18px; display: flex; gap: 12px; }
+  .lp-feat i { color: var(--accent); flex: none; }
+  .lp-feat b { display: block; margin-bottom: 4px; font-size: .92rem; }
+  .lp-feat span { color: var(--text-3); font-size: .8rem; line-height: 1.55; }
+  .lp-actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  .lp-actions .btn { padding: 12px 28px; font-size: .95rem; }
+  .lp-note { color: var(--text-3); font-size: .78rem; }
+  .lp-stats { display: flex; gap: 28px; margin: 22px 0; flex-wrap: wrap; }
+  .lp-stats div b { font-size: 1.3rem; font-family: var(--mono); color: var(--accent); }
+  .lp-stats div span { display: block; color: var(--text-3); font-size: .76rem; }
+  .lp-foot { margin-top: 44px; color: var(--text-3); font-size: .74rem; }
+</style>
+</head>
+<body>
+<div class="lp-hero">
+  <div class="lp-card">
+    <div class="lp-brand">
+      <div class="logo"><i data-lucide="book-open-text" style="width:22px;height:22px"></i></div>
+      <h1>DeepRead <span style="color:var(--text-3);font-size:.95rem;font-weight:400">Evidence-first Research</span></h1>
+    </div>
+    <div class="lp-tag">
+      把年报、券商研报与公告装进同一个证据库：原文逐页可查、财务数据带页码出处、
+      管理层承诺跨期追踪核验。AI 的每一句结论都必须能点回原文。
+    </div>
+    <div class="lp-stats">
+      <div><b>71+</b><span>券商研报证据页</span></div>
+      <div><b>3 层</b><span>采集/索引/分析解耦</span></div>
+      <div><b>FTS</b><span>全文逐页检索</span></div>
+    </div>
+    <div class="lp-features">
+      <div class="lp-feat"><i data-lucide="file-text"></i><div>
+        <b>原文级阅读</b><span>PDF.js 连续滚动、全文检索、缩略图与页码跳转，引用直达物理页。</span></div></div>
+      <div class="lp-feat"><i data-lucide="shield-check"></i><div>
+        <b>承诺核验</b><span>管理层承诺入库后跨报告自动核验，兑现/部分/未兑现事件化追踪。</span></div></div>
+      <div class="lp-feat"><i data-lucide="bar-chart-3"></i><div>
+        <b>财务事实</b><span>营收、净利、扣非、ROE 等指标带口径、报告期与原文页码，可审计。</span></div></div>
+      <div class="lp-feat"><i data-lucide="message-square-quote"></i><div>
+        <b>证据对话</b><span>AI 回答附带引用编号，拒答无证据的问题，Markdown 渲染原文引用。</span></div></div>
+    </div>
+    <div class="lp-actions">
+      <a class="btn teal" href="/index.html" style="text-decoration:none;display:inline-flex;align-items:center;gap:8px">
+        <i data-lucide="log-in" style="width:16px;height:16px"></i> 登录进入研究工作台</a>
+      <span class="lp-note">演示账号见部署说明 · API 数据接口需登录后调用</span>
+    </div>
+    <div class="lp-foot">DeepRead V2.2 · 数据来源：巨潮资讯网 / 东方财富公开接口 · 深读与对话消耗 AI 额度</div>
+  </div>
+</div>
+<script>lucide.createIcons();</script>
+</body>
+</html>

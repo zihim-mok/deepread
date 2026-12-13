@@ -143,8 +143,12 @@ def audit_material(material_id: str) -> dict:
         selected = [p for p in selected if isinstance(p, int)]
     except Exception:
         selected = []
+    from app.pipeline import docstore
+    real_path = docstore.resolve_path(doc["pdf_path"])
+    if not real_path:
+        return {"audited": 0, "confirmed": 0, "mismatch": 0, "not_found": 0}
     try:
-        n_pages, all_texts = _extract_page_texts(doc["pdf_path"])
+        n_pages, all_texts = _extract_page_texts(real_path)
     except Exception:
         return {"audited": 0, "confirmed": 0, "mismatch": 0, "not_found": 0}
     if not selected:
@@ -310,7 +314,11 @@ def verify_promises(code: str) -> dict:
         conn.close()
     if row is None:
         return {"verified": 0, "reason": "no processed periodic report"}
-    _, text, _ = _pdf_pages_text_periodic(row["pdf_path"])
+    from app.pipeline import docstore
+    _p = docstore.resolve_path(row["pdf_path"])
+    if not _p:
+        return {"verified": 0, "reason": "pdf 文件缺失"}
+    _, text, _ = _pdf_pages_text_periodic(_p)
     return verify_promises_vs(row["id"], code, text)
 
 
@@ -336,7 +344,11 @@ def _backfill_verify(material_id: str, code: str, base_result: dict | None) -> d
         conn.close()
     if newer is None:
         return None
-    _, text, _ = _pdf_pages_text_periodic(newer["pdf_path"])
+    from app.pipeline import docstore
+    _p = docstore.resolve_path(newer["pdf_path"])
+    if not _p:
+        return None
+    _, text, _ = _pdf_pages_text_periodic(_p)
     # DR-08 止损：核验目标是本材料（旧报告）刚入库的 pending 承诺，
     # 而不是"比本材料更早"的承诺（后者是 verify_promises_vs 的正向语义）。
     result = verify_promises_for_material(material_id, code, text)
@@ -479,6 +491,8 @@ def ensure_pages(doc_id: str) -> dict:
     阅读器不依赖深读完成；存量文档一次补建即可全文检索。
     未下载 PDF 时返回 {"indexed": False, "reason": ...}，不编造。
     """
+    from app.pipeline import docstore
+
     conn = get_materials_conn()
     try:
         row = conn.execute(
@@ -487,9 +501,10 @@ def ensure_pages(doc_id: str) -> dict:
         conn.close()
     if row is None:
         return {"indexed": False, "reason": "doc not found"}
-    if not row["pdf_path"] or not pathlib.Path(row["pdf_path"]).exists():
+    path = docstore.resolve_path(row["pdf_path"])
+    if not path or not path.exists():
         return {"indexed": False, "reason": "pdf 未下载"}
-    n, texts = _extract_page_texts(pathlib.Path(row["pdf_path"]), keep_full=True)
+    n, texts = _extract_page_texts(path, keep_full=True)
     conn = get_materials_conn()
     try:
         conn.execute("DELETE FROM document_pages WHERE doc_id = ?", (doc_id,))
@@ -504,6 +519,10 @@ def ensure_pages(doc_id: str) -> dict:
         conn.commit()
     finally:
         conn.close()
+    # 索引完成推进状态机（analyzed 不回退）
+    cur = docstore._current_status(doc_id)
+    if cur != docstore.ST_ANALYZED:
+        docstore.set_status(doc_id, docstore.ST_INDEXED)
     return {"indexed": True, "pages": n}
 
 
@@ -832,18 +851,39 @@ def process_material(material_id: str, info_code: str, title: str,
 
     Epic A/B/C 增量：全文逐页落库（document_pages+FTS）、运行台账
     （extraction_runs）、财务事实（financial_facts）、承诺事件（promise_events）。
+
+    V2.2 阶段1：下载与 LLM 解耦——PDF 下载成功即由 docstore 登记
+    （pdf_ready，带大小/页数/哈希），AI 分析失败不再影响原文可读。
     """
-    from app.pipeline import cninfo, eastmoney
+    from app.pipeline import cninfo, docstore, eastmoney
 
     run_id = f"r_{material_id}_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}"
     _run_start(run_id, material_id, "extract")
 
+    # 定位 doc_id（下载/登记以文档为单位，状态机挂在 documents 上）
+    conn = get_materials_conn()
+    try:
+        _row = conn.execute("SELECT doc_id FROM materials WHERE id = ?",
+                            (material_id,)).fetchone()
+        doc_id = _row["doc_id"] if _row else None
+    finally:
+        conn.close()
+
+    # 统一下载入口：缓存命中/旧路径恢复/重新下载 + 成功即登记
+    dl = docstore.ensure_pdf(doc_id, log=lambda m: None)
+    if dl["status"] != "ok":
+        _mark(material_id, "failed", 0)
+        _run_finish(run_id, "failed", 0,
+                    {"reason": f"PDF 获取失败({dl.get('error_type')})"})
+        return {"material_id": material_id, "status": "failed",
+                "reason": f"PDF 获取失败: {dl.get('reason', '')[:120]}",
+                "error_type": dl.get("error_type")}
+    pdf_path = pathlib.Path(dl["path"])
+
     if source == "periodic_report":
-        pdf_path = cninfo.download_pdf(info_code)
         pages, text, read_pages = _pdf_pages_text_periodic(pdf_path)
         prompt = PERIODIC_PROMPT
     else:
-        pdf_path = eastmoney.download_pdf(info_code)
         pages, text, read_pages = _pdf_pages_text(pdf_path)
         prompt = EXTRACT_PROMPT
     if not text.strip():
@@ -854,8 +894,9 @@ def process_material(material_id: str, info_code: str, title: str,
     # Epic A：逐页原文落库（全文底座，失败不阻塞抽取主流程）
     try:
         store_pages(material_id, pdf_path)
+        docstore.set_status(doc_id, docstore.ST_INDEXED)
     except Exception:
-        pass
+        docstore.set_status(doc_id, docstore.ST_PDF_READY)  # 索引失败不降原文可读
 
     out = chat([{
         "role": "user",
@@ -864,15 +905,23 @@ def process_material(material_id: str, info_code: str, title: str,
     data = _parse_json_loose(out["content"])
     if data is None:
         _mark(material_id, "failed", out["tokens"])
+        if doc_id:
+            docstore.set_status(doc_id, docstore.ST_ANA_FAILED)
         _run_finish(run_id, "failed", out["tokens"], {"reason": "模型输出解析失败"})
         return {"material_id": material_id, "status": "failed", "reason": "模型输出解析失败"}
 
     conn = get_materials_conn()
     try:
+        # V2.2：pdf_path 统一存相对路径（跨部署可迁移）；LLM 失败不影响该值
+        try:
+            rel_path = pdf_path.resolve().relative_to(
+                docstore.STORE_DIR.resolve()).as_posix()
+        except ValueError:
+            rel_path = pdf_path.name
         conn.execute(
             "UPDATE documents SET pages = ?, pdf_path = ?, read_pages = ? WHERE id ="
             " (SELECT doc_id FROM materials WHERE id = ?)",
-            (pages, str(pdf_path), json.dumps(read_pages), material_id))
+            (pages, rel_path, json.dumps(read_pages), material_id))
         conn.execute("UPDATE materials SET status = 'done', tokens = ?,"
                      " processed_at = datetime('now','localtime') WHERE id = ?",
                      (out["tokens"], material_id))
@@ -986,6 +1035,9 @@ def process_material(material_id: str, info_code: str, title: str,
         "promises": n_promises, "facts": n_facts,
         "verified": (verify_result or {}).get("verified", 0),
         "audit": audit_result})
+
+    if doc_id:
+        docstore.set_status(doc_id, docstore.ST_ANALYZED)
 
     return {"material_id": material_id, "status": "done", "tokens": out["tokens"],
             "summary": data.get("summary_zh"), "tone": data.get("tone_score"),

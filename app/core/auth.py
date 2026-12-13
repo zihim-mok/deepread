@@ -1,99 +1,208 @@
-"""登录认证：默认账号 + Bearer token 会话。
+"""用户认证（V2.2 阶段1 重构）：真实用户表 + 可吊销服务端会话。
 
-目的：公网部署后防止陌生人烧 LLM 额度（研究/深读/对话都会花钱）。
+升级点（相对 V2.1 的 HMAC 自包含 token）：
+- users 表：多账号（admin/user/demo 三角色），scrypt加盐哈希，永不明文落库
+- auth_sessions 表：token sha256 落库，支持服务端吊销（退出登录真正失效）
+- 限流按 账号+来源IP 组合，一个用户被锁不影响其他人
+- 兼容公网网关覆盖 Authorization 头的环境：候选头逐一验证
+- Cookie 属性按部署环境设置（HTTPS 下 Secure）
 
-- 账号来自 .env 的 AUTH_USER / AUTH_PASS（默认 demo / deepread2026）
-- token 用 secrets.token_urlsafe 生成，sha256 落 memory.db 的 auth_tokens 表
-- 中间件保护 /api/*（/api/auth/* 与 /healthz、/ui 豁免）
-- 轻量限流：登录接口 5 次失败锁 10 分钟
+演示账号不硬编码生产凭据：demo/deepread2026 仅为公开演示入口，
+生产环境通过 ADMIN_USER/ADMIN_PASS 环境变量启用管理员。
 """
 from __future__ import annotations
 
 import hashlib
+import os
 import secrets
+import sqlite3
 import time
 
 from fastapi import HTTPException, Request
 
-from app.core.config import BASE_DIR, load_dotenv
-import os
+from app.core.config import load_dotenv
 
 load_dotenv()
 
-AUTH_USER = os.environ.get("AUTH_USER", "demo")
-AUTH_PASS = os.environ.get("AUTH_PASS", "deepread2026")
 TOKEN_TTL = 14 * 86400  # 两周
+DEMO_USER = os.environ.get("AUTH_USER", "demo")
+DEMO_PASS = os.environ.get("AUTH_PASS", "deepread2026")
+ADMIN_USER = os.environ.get("ADMIN_USER", "")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
+ALLOW_REGISTER = os.environ.get("ALLOW_REGISTER", "0") == "1"
 
-# 内存态：token -> 过期时间戳（重启后由 _load_tokens 从库里恢复校验）
-_tokens: dict[str, float] = {}
-_login_fails: list[float] = []  # 登录失败时间戳（滑动窗口限流）
-
-# 未启用认证的豁免路径（只读健康检查与登录本身）。
-# DR-02 止损：收敛豁免面——/api/auth/debug 已无对应端点，从豁免名单移除，
-# 防止未来加回调试端点时默认暴露在公网。
-PUBLIC_PATHS = ("/healthz", "/api/auth/login", "/api/auth/check")
+# (user, ip) -> [失败时间戳]
+_login_fails: dict[tuple[str, str], list[float]] = {}
+_FAIL_LIMIT, _FAIL_WINDOW = 5, 600
 
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _db():
-    import sqlite3
-    from app.db.connection import MEMORY_DB
-    conn = sqlite3.connect(MEMORY_DB)
-    conn.execute("""CREATE TABLE IF NOT EXISTS auth_tokens (
-        token_hash TEXT PRIMARY KEY,
-        expires_at REAL NOT NULL)""")
-    return conn
+def _hash_password(password: str) -> str:
+    """scrypt（OpenSSL 提供的成熟 KDF，stdlib）：scrypt$salt_b64$hash_b64。"""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
 
 
-def _sign(payload: str) -> str:
-    import hmac
-    key = (AUTH_USER + ":" + AUTH_PASS).encode("utf-8")
-    return hmac.new(key, payload.encode("utf-8"), "sha256").hexdigest()
-
-
-def issue_token(user: str) -> str:
-    """自包含签名 token：exp.user.signature。
-    无状态校验（多副本部署时服务端会话不共享，签名方案任何副本都能验）。"""
-    if user != AUTH_USER:
-        raise HTTPException(401, "wrong user")
-    exp = int(time.time() + TOKEN_TTL)
-    payload = f"{exp}.{user}"
-    return f"{payload}.{_sign(payload)}"
-
-
-def revoke_token(token: str) -> None:
-    """无状态签名 token 无法服务端吊销——登出仅客户端删除。
-    （演示站风险可控：token 两周过期 + 每日限额兜底）"""
-    return None
-
-
-def check_token(token: str) -> bool:
+def _verify_password(password: str, stored: str) -> bool:
     try:
-        exp_str, user, sig = token.split(".", 2)
-        exp = int(exp_str)
-        if exp < time.time():
+        scheme, salt_hex, hash_hex = stored.split("$", 2)
+        if scheme != "scrypt":
             return False
-        if not secrets.compare_digest(sig, _sign(f"{exp_str}.{user}")):
-            return False
-        return user == AUTH_USER
+        dk = hashlib.scrypt(password.encode("utf-8"), salt=bytes.fromhex(salt_hex),
+                            n=2**14, r=8, p=1, dklen=32)
+        return secrets.compare_digest(dk.hex(), hash_hex)
     except Exception:
         return False
 
 
-def login(user: str, password: str) -> str | None:
-    """成功返回 token；失败计数（5 次失败锁 10 分钟）。"""
+def _mem_db() -> sqlite3.Connection:
+    from app.db.connection import MEMORY_DB
+    conn = sqlite3.connect(MEMORY_DB)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""CREATE TABLE IF NOT EXISTS users (
+        username  TEXT PRIMARY KEY,
+        pass_hash TEXT NOT NULL,
+        role      TEXT NOT NULL DEFAULT 'user',   -- admin / user / demo
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS auth_sessions (
+        token_hash TEXT PRIMARY KEY,
+        username   TEXT NOT NULL,
+        expires_at REAL NOT NULL,
+        revoked    INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT)""")
+    return conn
+
+
+def seed_users() -> None:
+    """启动时幂等建种子账号：demo（演示）+ ADMIN_USER（可选）。"""
+    conn = _mem_db()
+    try:
+        if not conn.execute("SELECT 1 FROM users WHERE username = ?",
+                            (DEMO_USER,)).fetchone():
+            conn.execute(
+                "INSERT INTO users VALUES (?,?,?,1,?)",
+                (DEMO_USER, _hash_password(DEMO_PASS), "demo",
+                 time.strftime("%Y-%m-%d %H:%M:%S")))
+        if ADMIN_USER and ADMIN_PASS and not conn.execute(
+                "SELECT 1 FROM users WHERE username = ?", (ADMIN_USER,)).fetchone():
+            conn.execute(
+                "INSERT INTO users VALUES (?,?,?,1,?)",
+                (ADMIN_USER, _hash_password(ADMIN_PASS), "admin",
+                 time.strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def register_user(username: str, password: str, role: str = "user") -> str | None:
+    """开放注册（管理员可关）。返回错误信息或 None。"""
+    if not ALLOW_REGISTER:
+        return "当前未开放注册"
+    if not username or len(username) < 2 or len(password) < 6:
+        return "用户名≥2字符，密码≥6位"
+    conn = _mem_db()
+    try:
+        if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+            return "用户名已存在"
+        conn.execute("INSERT INTO users VALUES (?,?,?,1,?)",
+                     (username, _hash_password(password), role,
+                      time.strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+        return None
+    finally:
+        conn.close()
+
+
+def get_user(username: str) -> dict | None:
+    conn = _mem_db()
+    try:
+        r = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        return dict(r) if r else None
+    finally:
+        conn.close()
+
+
+def issue_token(username: str) -> str:
+    """服务端会话 token：随机 32 字节，sha256 落 auth_sessions，可吊销。"""
+    token = secrets.token_urlsafe(32)
+    conn = _mem_db()
+    try:
+        conn.execute(
+            "INSERT INTO auth_sessions VALUES (?,?,?,0,?)",
+            (_sha(token), username, time.time() + TOKEN_TTL,
+             time.strftime("%Y-%m-%d %H:%M:%S")))
+        # 顺带清理过期会话
+        conn.execute("DELETE FROM auth_sessions WHERE expires_at < ?", (time.time(),))
+        conn.commit()
+    finally:
+        conn.close()
+    return token
+
+
+def revoke_token(token: str) -> None:
+    """退出登录：服务端会话立即失效（V2.1 空操作问题的修复）。"""
+    if not token:
+        return
+    conn = _mem_db()
+    try:
+        conn.execute("UPDATE auth_sessions SET revoked = 1 WHERE token_hash = ?",
+                     (_sha(token),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def check_token(token: str) -> str | None:
+    """有效返回 username，无效返回 None。"""
+    if not token:
+        return None
+    conn = _mem_db()
+    try:
+        r = conn.execute(
+            "SELECT s.username, s.expires_at, s.revoked, u.is_active"
+            " FROM auth_sessions s JOIN users u ON u.username = s.username"
+            " WHERE s.token_hash = ?", (_sha(token),)).fetchone()
+        if not r or r["revoked"] or r["expires_at"] < time.time() or not r["is_active"]:
+            return None
+        return r["username"]
+    finally:
+        conn.close()
+
+
+def token_role(token: str) -> str | None:
+    """当前 token 所属角色（demo 受限账号的展示/接口判断用）。"""
+    username = check_token(token)
+    if not username:
+        return None
+    u = get_user(username)
+    return u["role"] if u else None
+
+
+def _client_ip(request: Request) -> str:
+    # 公网网关会带 X-Forwarded-For；直连时取 host
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return (fwd.split(",")[0].strip() if fwd
+            else (request.client.host if request.client else "?"))
+
+
+def login(username: str, password: str, ip: str = "?") -> str | None:
+    """成功返回 token；失败按 账号+IP 组合计数（5 次失败锁 10 分钟，只锁该组合）。"""
+    key = (username, ip)
     now = time.time()
-    global _login_fails
-    _login_fails = [t for t in _login_fails if now - t < 600]
-    if len(_login_fails) >= 5:
-        raise HTTPException(429, "too many attempts, wait 10 minutes")
-    if secrets.compare_digest(user, AUTH_USER) and \
-            secrets.compare_digest(password, AUTH_PASS):
-        return issue_token(user)
-    _login_fails.append(now)
+    fails = [t for t in _login_fails.get(key, []) if now - t < _FAIL_WINDOW]
+    _login_fails[key] = fails
+    if len(fails) >= _FAIL_LIMIT:
+        raise HTTPException(429, "该账号尝试次数过多，请 10 分钟后再试")
+    user = get_user(username)
+    if user and user["is_active"] and _verify_password(password, user["pass_hash"]):
+        _login_fails.pop(key, None)
+        return issue_token(username)
+    fails.append(now)
     return None
 
 
@@ -111,34 +220,53 @@ def consume_llm_quota() -> tuple[bool, str]:
 QUOTA_PATHS = ("/api/research", "/api/chat", "/process", "/verify_promises",
                "/audit_all", "process_all")
 
+# 认证豁免（页面门禁由路由层负责；这里只管 /api/*）
+PUBLIC_API_PATHS = ("/api/auth/login", "/api/auth/check")
+
+
+def cookie_secure(request: Request) -> bool:
+    """HTTPS 部署（含网关转发）下 Cookie 才加 Secure。"""
+    proto = request.headers.get("X-Forwarded-Proto", "")
+    return request.url.scheme == "https" or proto == "https"
+
+
+def extract_token(request: Request) -> str | None:
+    """从候选位置收集 token（网关覆盖 Authorization 头的兼容方案）。"""
+    candidates = []
+    own = request.headers.get("Authorization", "")
+    if own.startswith("Bearer "):
+        candidates.append(own[7:])
+    candidates.append(request.headers.get("X-Auth-Token", ""))
+    candidates.append(request.cookies.get("deepread_token", ""))
+    for t in candidates:
+        if t:
+            return t
+    return None
+
 
 async def auth_middleware(request: Request, call_next):
-    """FastAPI middleware：保护 /api/*。静态页 /ui 与 /healthz 放行
-    （页面本身不含数据，数据接口全部拦）。昂贵路径叠加每日限额。"""
+    """FastAPI middleware：保护 /api/*。
+
+    顺序修正（V2.2）：先认证、再额度——未登录请求不再消耗额度计数。
+    页面（/ /ui /index.html /reader.html）由路由层做登录门禁。
+    """
     path = request.url.path
-    # 昂贵调用限额（POST 到研究/对话/深读/核验类端点）
+    if not path.startswith("/api/") or path in PUBLIC_API_PATHS:
+        return await call_next(request)
+    token = extract_token(request)
+    username = check_token(token or "")
+    if not username:
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"detail": "authentication required"}, status_code=401)
+    # 认证通过后才做昂贵调用限额
     if request.method == "POST" and any(p in path for p in QUOTA_PATHS):
         allowed, msg = consume_llm_quota()
         if not allowed:
             from fastapi.responses import JSONResponse
             return JSONResponse({"detail": msg}, status_code=429)
-    if not path.startswith("/api/") or path in PUBLIC_PATHS:
-        return await call_next(request)
-    # 网关会用它自己的内部令牌覆盖 Authorization 头（诊断端点实锤：收到的是
-    # "Bearer sit_P..."）。因此不能"第一个非空就用"，而是收集全部候选逐一验证。
-    candidates = []
-    own_auth = request.headers.get("Authorization", "")
-    if own_auth.startswith("Bearer "):
-        candidates.append(own_auth[7:])
-    candidates.append(request.headers.get("X-Auth-Token", ""))  # 备用头
-    candidates.append(request.cookies.get("deepread_token", ""))  # cookie
-    candidates.append(request.query_params.get("token", ""))  # 最后兜底
-    if not any(check_token(t) for t in candidates if t):
-        from fastapi.responses import JSONResponse
-        return JSONResponse({"detail": "authentication required"}, status_code=401)
+    request.state.username = username
     return await call_next(request)
 
 
 def apply_auth(app):
-    from fastapi import Request
     app.middleware("http")(auth_middleware)

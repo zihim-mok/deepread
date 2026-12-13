@@ -110,6 +110,11 @@ def test_04_backfill_verify_targets_own_promises(monkeypatch):
                 {"id": "p_x", "status": "fulfilled", "note": "P47 已达成"}]}),
             "tokens": 50,
         })
+        # V2.2：_backfill_verify 走 docstore.resolve_path 校验文件存在，
+        # 在隔离的 PDF_STORE_DIR 里放占位文件（内容由 mock 接管）
+        from app.pipeline import docstore
+        docstore.STORE_DIR.mkdir(parents=True, exist_ok=True)
+        (docstore.STORE_DIR / "fake_new.pdf").write_bytes(b"stub")
 
         result = extract._backfill_verify("m_old", "000338",
                                           {"verified": 0, "tokens": 0})
@@ -154,29 +159,31 @@ def test_05_seed_guard():
     conn.close()
 
 
-# 附：auth token 语义 ---------------------------------------------------------
+# 附：auth 会话语义（V2.2：服务端会话，可吊销）----------------------------
 
 
 def test_06_token_semantics():
-    """签名 token 的基本语义：过期拒绝、篡改拒绝、正确凭据通过。"""
-    import time
-
+    """V2.2 会话语义：签发后有效、吊销后失效、未知用户拒绝、密码哈希可验证。"""
     from app.core import auth
 
-    token = auth.issue_token("tuser")
-    assert auth.check_token(token)
-    # 篡改 payload
-    exp, user, sig = token.split(".", 2)
-    assert not auth.check_token(f"{int(exp) + 9999}.{user}.{sig}")
-    # 过期
-    forged_exp = int(time.time() - 10)
-    import hmac
-    key = (auth.AUTH_USER + ":" + auth.AUTH_PASS).encode()
-    good_sig = hmac.new(key, f"{forged_exp}.tuser".encode(), "sha256").hexdigest()
-    assert not auth.check_token(f"{forged_exp}.tuser.{good_sig}")
-    # 错误用户
-    with pytest.raises(Exception):
-        auth.issue_token("admin")
+    auth.seed_users()  # 临时目录库：幂等建种子账号（AUTH_USER=tuser）
+    token = auth.issue_token(auth.DEMO_USER if not auth.get_user("tuser") else "tuser")
+    assert auth.check_token(token) in ("tuser", auth.DEMO_USER)
+    # 垃圾/伪造 token 拒绝
+    assert not auth.check_token("garbage.token.value")
+    assert not auth.check_token("")
+    # 吊销后立即失效（退出登录真正生效）
+    auth.revoke_token(token)
+    assert not auth.check_token(token)
+    # 不存在的用户无 token
+    assert auth.check_token(None) is None
+    # 密码哈希：正确验证 / 错误拒绝 / 两次哈希盐不同
+    h = auth._hash_password("secret123")
+    assert auth._verify_password("secret123", h)
+    assert not auth._verify_password("wrong", h)
+    assert h != auth._hash_password("secret123")
+    # 未知用户登录失败
+    assert auth.login("no_such_user", "x") is None
 
 
 def test_07_memory_untouched():

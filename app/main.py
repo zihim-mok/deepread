@@ -21,14 +21,18 @@ from app.pipeline import jobs, research
 
 FRONTEND_DIR = pathlib.Path(__file__).resolve().parents[1] / "frontend" / "web"
 FRONTEND = FRONTEND_DIR / "index.html"
+LANDING = FRONTEND_DIR / "landing.html"
 
-app = FastAPI(title="deepread", version="0.2.0")
+app = FastAPI(title="deepread", version="0.3.0")
 auth.apply_auth(app)
 
 # 确保双库 schema 存在（空库也能启动，数据全部来自真实管道）
 ensure_data_dir()
 _apply_schema(get_materials_conn(), "materials_schema.sql")
 _apply_schema(sqlite3.connect(MEMORY_DB), "memory_schema.sql")
+
+# V2.2 阶段1：种子用户（demo + 可选 admin）
+auth.seed_users()
 
 
 def _migrate_fts_tokenizer() -> None:
@@ -58,10 +62,22 @@ def _migrate_fts_tokenizer() -> None:
 
 _migrate_fts_tokenizer()
 
-# V2.1 来源信息迁移（幂等）+ 存量回填（后台线程，不阻塞启动）
+# V2.1/V2.2 列迁移（幂等）：来源信息贯穿 + 文档状态机列
 from app.db.migrate import migrate_sources
 
 _migrated_cols = migrate_sources()
+
+# 存量修复：旧绝对路径 → 相对路径，doc_status 按真实文件/索引/分析状态推导
+import threading as _th
+
+def _fix_legacy_paths_async():
+    try:
+        from app.pipeline import docstore
+        docstore.migrate_legacy_paths()
+    except Exception:
+        pass  # 失败下次启动重试（幂等）
+
+_th.Thread(target=_fix_legacy_paths_async, daemon=True).start()
 
 
 def _sources_need_backfill() -> bool:
@@ -93,30 +109,40 @@ class AuthBody(BaseModel):
 
 
 @app.post("/api/auth/login")
-def api_login(body: dict, response: Response):
+def api_login(body: dict, request: Request, response: Response):
     user = str(body.get("user") or "")
     password = str(body.get("pass") or body.get("password") or "")
-    token = auth.login(user, password)
+    token = auth.login(user, password, ip=auth._client_ip(request))
     if not token:
-        raise HTTPException(401, "wrong credentials")
-    response.set_cookie("deepread_token", token, max_age=14 * 86400,
-                        httponly=True, samesite="lax")
-    return {"token": token, "user": user}
+        raise HTTPException(401, "账号或密码错误")
+    # Cookie 属性按部署环境设置：HTTPS（含网关转发）下加 Secure
+    response.set_cookie(
+        "deepread_token", token, max_age=14 * 86400,
+        httponly=True, samesite="lax", secure=auth.cookie_secure(request),
+        path="/")
+    return {"token": token, "user": user,
+            "role": auth.get_user(user)["role"] if auth.get_user(user) else "user"}
 
 
 @app.post("/api/auth/logout")
-def api_logout(request: Request):
-    auth_header = request.headers.get("Authorization", "")
-    token = auth_header[7:] if auth_header.startswith("Bearer ") else ""
+def api_logout(request: Request, response: Response):
+    """退出登录：吊销服务端会话 + 清除 Cookie（客户端 localStorage 由前端清）。"""
+    token = auth.extract_token(request)
     if token:
         auth.revoke_token(token)
+    response.delete_cookie("deepread_token", path="/")
     return {"ok": True}
 
 
 @app.get("/api/auth/check")
-def api_auth_check():
-    # check 逻辑在中间件里(带 token 访问即校验),到达这里就是有效
-    return {"ok": True}
+def api_auth_check(request: Request):
+    """真实校验（V2.2 修复：不再无条件 ok:true）。无效返回 401。"""
+    token = auth.extract_token(request)
+    username = auth.check_token(token or "")
+    if not username:
+        raise HTTPException(401, "authentication required")
+    u = auth.get_user(username)
+    return {"ok": True, "user": username, "role": u["role"] if u else "user"}
 
 
 class ChatBody(BaseModel):
@@ -339,7 +365,8 @@ def company_materials(code: str):
             conn,
             "SELECT m.id AS material_id, d.id AS doc_id, d.title, d.source,"
             " d.pub_date, d.pages, d.read_pages, m.status, m.tokens,"
-            " d.broker, d.platform, d.source_url, d.pdf_url, d.author, d.report_period"
+            " d.broker, d.platform, d.source_url, d.pdf_url, d.author,"
+            " d.report_period, d.doc_status, d.pdf_size, d.downloaded_at"
             " FROM documents d LEFT JOIN materials m ON m.doc_id = d.id"
             " WHERE d.code = ? ORDER BY d.pub_date DESC",
             (code,),
@@ -405,7 +432,9 @@ def doc_page(doc_id: str, page_no: int):
 
 @app.get("/api/doc/{doc_id}/pdf")
 def doc_pdf(doc_id: str):
-    """Epic A：PDF 原文流（前端阅读器内嵌）。只允许项目 downloads/ 下的文件。"""
+    """PDF 原文流（前端阅读器内嵌）。路径由 docstore 统一解析（相对路径 +
+    旧绝对路径恢复），只允许 PDF_STORE_DIR 下的文件。"""
+    from app.pipeline import docstore
     conn = get_materials_conn()
     try:
         row = conn.execute(
@@ -413,15 +442,15 @@ def doc_pdf(doc_id: str):
     finally:
         conn.close()
     if row is None or not row["pdf_path"]:
-        raise HTTPException(404, "pdf not available")
-    path = pathlib.Path(row["pdf_path"])
-    allowed_root = (pathlib.Path(__file__).resolve().parents[1] / "downloads").resolve()
+        raise HTTPException(404, "pdf not downloaded yet")
+    path = docstore.resolve_path(row["pdf_path"])
+    if path is None:
+        raise HTTPException(
+            404, "pdf file missing on disk（缓存丢失，点获取原文可自动恢复）")
     try:
-        path.resolve().relative_to(allowed_root)
+        path.resolve().relative_to(docstore.STORE_DIR.resolve())
     except ValueError:
         raise HTTPException(403, "pdf path not allowed")
-    if not path.exists():
-        raise HTTPException(404, "pdf file missing on disk")
     # inline：不带 filename（那会触发 attachment 响应导致 iframe 下载而非内嵌）
     return FileResponse(str(path), media_type="application/pdf",
                         headers={"Content-Disposition": "inline"})
@@ -458,28 +487,31 @@ def doc_ensure_pages(doc_id: str):
 
 @app.post("/api/doc/{doc_id}/fetch")
 def doc_fetch(doc_id: str):
-    """仅下载 PDF（不消耗 AI 分析额度）：阅读器「下载原文」入口。"""
+    """下载原文（不消耗 AI 额度）：docstore 统一入口——缓存校验/旧路径
+    恢复/重新下载，成功即登记（pdf_ready，带大小/页数/哈希），并顺手
+    免 LLM 建全文索引。AI 分析与原文可读彻底解耦。"""
+    from app.pipeline import docstore, extract as extract_pipeline
     conn = get_materials_conn()
     try:
-        row = conn.execute(
-            "SELECT m.id AS material_id, d.source FROM documents d"
-            " LEFT JOIN materials m ON m.doc_id = d.id WHERE d.id = ?",
-            (doc_id,)).fetchone()
+        row = conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone()
     finally:
         conn.close()
     if row is None:
         raise HTTPException(404, "doc not found")
-    from app.pipeline import cninfo, eastmoney
-    mid = row["material_id"] or ""
+    result = docstore.ensure_pdf(doc_id)
+    if result["status"] != "ok":
+        raise HTTPException(502, {
+            "error_type": result.get("error_type", "upstream_error"),
+            "detail": f"下载失败: {result.get('reason', '')[:160]}"})
+    # 全文索引免 LLM 补建（失败不影响阅读）
     try:
-        if (row["source"] or "") == "periodic_report":
-            aid = mid[len("m_cninfo_"):] if mid.startswith("m_cninfo_") else doc_id[len("d_cninfo_"):]
-            path = cninfo.download_pdf(aid)
-        else:
-            path = eastmoney.download_pdf(doc_id[2:])
-    except Exception as exc:
-        raise HTTPException(502, f"下载失败: {str(exc)[:160]}")
-    return {"doc_id": doc_id, "pdf_path": str(path)}
+        idx = extract_pipeline.ensure_pages(doc_id)
+        result["indexed"] = idx.get("indexed", False)
+        result["index_pages"] = idx.get("pages")
+    except Exception:
+        result["indexed"] = False
+    result["doc_id"] = doc_id
+    return result
 
 
 @app.get("/api/doc/{doc_id}/search")
@@ -878,20 +910,38 @@ def global_search(q: str):
     return {"companies": companies, "documents": documents, "promises": promises}
 
 
+def _is_authenticated(request: Request) -> bool:
+    return bool(auth.check_token(auth.extract_token(request) or ""))
+
+
 @app.get("/")
 @app.get("/ui")
-def ui():
+def ui(request: Request):
+    """登录门禁：未登录展示产品介绍 Landing Page；已认证进入工作台。"""
+    if _is_authenticated(request):
+        return FileResponse(FRONTEND, media_type="text/html")
+    return FileResponse(LANDING, media_type="text/html")
+
+
+@app.get("/index.html")
+def index_gated(request: Request):
+    """工作台入口：index.html 自带登录层（API 401 时弹出登录框），
+    认证由 /api/* 中间件兜底，页面本身不含数据，直接放行。"""
     return FileResponse(FRONTEND, media_type="text/html")
 
 
+@app.get("/reader.html")
 @app.get("/reader")
-def reader_page():
-    """独立阅读器（PDF.js 三栏）。"""
+def reader_page(request: Request):
+    """独立阅读器（PDF.js 三栏）。未认证重定向到 Landing（数据接口反正 401）。"""
+    if not _is_authenticated(request):
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse("/", status_code=302)
     return FileResponse(FRONTEND_DIR / "reader.html", media_type="text/html")
 
 
-# 静态资源（js/css/vendor/reader.html，不含数据；/api/* 仍由认证中间件拦截）。
+# 静态资源（js/css/vendor，不含数据；/api/* 仍由认证中间件拦截）。
 # 挂在根路径、置于所有 API 路由之后：已注册路由优先命中，其余回落到静态文件。
 from fastapi.staticfiles import StaticFiles
 
-app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="static")
+app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=False), name="static")

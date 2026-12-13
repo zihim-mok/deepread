@@ -20,8 +20,17 @@ async function request(path, opts = {}, retry = true) {
   }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    const err = new Error(data.detail || resp.statusText || "request failed");
+    // detail 可能是字符串，也可能是结构化对象 {error_type, detail}（如 PDF 下载分类错误）
+    let msg = resp.statusText || "request failed";
+    let errType = "";
+    if (typeof data.detail === "string") msg = data.detail;
+    else if (data.detail && typeof data.detail === "object") {
+      msg = data.detail.detail || msg;
+      errType = data.detail.error_type || "";
+    }
+    const err = new Error(msg);
     err.status = resp.status;
+    err.errorType = errType;
     throw err;
   }
   return data;
@@ -48,7 +57,12 @@ export function login(user, pass) {
 export function logout() {
   const token = localStorage.getItem("dr_token");
   localStorage.removeItem("dr_token");
-  if (token) fetch("/api/auth/logout", { method: "POST", headers: { Authorization: "Bearer " + token } }).catch(() => {});
+  // 清私人会话缓存（阅读器返回地址、对话草稿等按会话保存的状态）
+  sessionStorage.removeItem("dr_reader_return");
+  if (token) {
+    fetch("/api/auth/logout", { method: "POST",
+      headers: { Authorization: "Bearer " + token } }).catch(() => {});
+  }
 }
 
 // 任务轮询：返回 stop 函数；onTick(job) 每次轮询回调，job.done 时停止
