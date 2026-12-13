@@ -19,8 +19,7 @@ jobs:
           pip install -r requirements.txt
           pip install pytest httpx
       - name: Run regression tests (isolated temp data dir, no paid API calls)
-        env:
-          AUTH_USER: ci_user
-          AUTH_PASS: ci_pass
-          # 不配置 LLM_API_KEY：全流程规则模式/mock，绝不产生费用
+        # 不设置 AUTH_USER/AUTH_PASS：tests/conftest.py 的 setdefault 会种下
+        # tuser/tpass 测试账号（设置反而会覆盖 conftest，导致登录回归 401）
+        # 不配置 LLM_API_KEY：全流程规则模式/mock，绝不产生费用
         run: python -m pytest tests/ -v
