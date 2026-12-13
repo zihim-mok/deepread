@@ -365,8 +365,9 @@ def _register_cninfo_doc(conn, code: str, r: dict, doc_source: str) -> tuple[str
     conn.execute(
         "INSERT INTO documents (id, code, title, source, pub_date, pages,"
         " pdf_path, ocr_used, broker, source_url, pdf_url, platform,"
-        " author, report_period, doc_type)"
-        " VALUES (?,?,?,?,?,0,NULL,0,NULL,?,?, '巨潮资讯网', NULL, ?, ?)",
+        " author, report_period, doc_type, doc_status)"
+        " VALUES (?,?,?,?,?,0,NULL,0,NULL,?,?, '巨潮资讯网', NULL, ?, ?,"
+        " 'registered')",
         (doc_id, code, r["title"], doc_source, r["pub_date"],
          ("http://www.cninfo.com.cn/new/disclosure/detail"
           f"?announcementId={r['announce_id']}"),
@@ -444,8 +445,9 @@ def collect_l0(query: str, mode: str = "standard", log=None,
             conn.execute(
                 "INSERT INTO documents (id, code, title, source, pub_date, pages,"
                 " pdf_path, ocr_used, broker, source_url, pdf_url, platform,"
-                " author, report_period, doc_type)"
-                " VALUES (?,?,?,?,?,0,NULL,0,?,?,?,'东方财富',?,NULL,NULL)",
+                " author, report_period, doc_type, doc_status)"
+                " VALUES (?,?,?,?,?,0,NULL,0,?,?,?,'东方财富',?,NULL,NULL,"
+                " 'registered')",
                 (doc_id, code, r["title"], "broker_report", r["pub_date"],
                  broker,
                  f"https://data.eastmoney.com/report/info/{r['info_code']}.html",
@@ -483,7 +485,8 @@ def collect_l1(code: str, log=None, limit: int = 120) -> dict:
     try:
         rows = [dict(r) for r in conn.execute(
             "SELECT id, title FROM documents WHERE code = ?"
-            " AND doc_status IN ('registered', 'pending_download', 'download_failed')"
+            " AND (doc_status IS NULL OR doc_status IN"
+            " ('registered', 'pending_download', 'download_failed'))"
             " ORDER BY pub_date DESC LIMIT ?", (code, limit)).fetchall()]
     finally:
         conn.close()

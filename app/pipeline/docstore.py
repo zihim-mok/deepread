@@ -262,14 +262,35 @@ def migrate_legacy_paths() -> int:
     finally:
         conn.close()
     STORE_DIR.mkdir(exist_ok=True)
+    store_resolved = STORE_DIR.resolve()
     for r in rows:
         doc_id = r["id"]
         updates: dict = {}
         p = resolve_path(r["pdf_path"]) if r["pdf_path"] else None
+        if p and not p.exists():
+            # 旧绝对路径（迁移部署后失效）→ 尝试 STORE_DIR 下同名文件兜底
+            fallback = STORE_DIR / pathlib.Path(r["pdf_path"]).name
+            p = fallback if fallback.exists() else None
+        if p:
+            # 文件在 STORE_DIR 外（如旧部署的绝对路径）→ 收编进 STORE_DIR
+            try:
+                p.resolve().relative_to(store_resolved)
+            except ValueError:
+                try:
+                    import shutil
+                    dest = STORE_DIR / p.name
+                    if not dest.exists() and p.exists():
+                        shutil.copyfile(p, dest)
+                    p = dest if dest.exists() else None
+                except Exception:
+                    p = None
         if p:
             ok, _, pages = validate_pdf(p)
             if ok:
-                rel = p.resolve().relative_to(STORE_DIR.resolve()).as_posix()
+                try:
+                    rel = p.resolve().relative_to(store_resolved).as_posix()
+                except ValueError:
+                    rel = p.name  # 收编失败时仍按文件名兜底（读取按 STORE_DIR 解析）
                 if (r["pdf_path"] or "") != rel:
                     updates["pdf_path"] = rel
                 if r["m_status"] == "done":
@@ -290,6 +311,8 @@ def migrate_legacy_paths() -> int:
                          (*updates.values(), doc_id))
             conn.commit()
             fixed += 1
+        except Exception:
+            pass  # 单行修复失败不阻塞其余
         finally:
             conn.close()
     return fixed
