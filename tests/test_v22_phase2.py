@@ -28,12 +28,18 @@ def test_01_jobs_persist_and_recover():
     # 模拟服务重启遗留
     from app.db.connection import MEMORY_DB
     import sqlite3
-    conn = sqlite3.connect(MEMORY_DB)
-    conn.execute("INSERT OR REPLACE INTO jobs (id, kind, target, status, logs, started)"
-                 " VALUES ('j_legacy', '遗留任务', '', 'running', '[]', ?)",
-                 (time.time(),))
-    conn.commit()
-    conn.close()
+    for attempt in range(5):
+        try:
+            conn = sqlite3.connect(MEMORY_DB, timeout=30)
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("INSERT OR REPLACE INTO jobs (id, kind, target, status, logs, started)"
+                         " VALUES ('j_legacy', '遗留任务', '', 'running', '[]', ?)",
+                         (time.time(),))
+            conn.commit()
+            conn.close()
+            break
+        except sqlite3.OperationalError:
+            time.sleep(0.5 * (attempt + 1))
     n = jobs.recover_interrupted()
     assert n >= 1
     assert jobs.get("j_legacy")["status"] == "interrupted"

@@ -34,8 +34,9 @@ _cv = threading.Condition(_lock)
 
 def _db() -> sqlite3.Connection:
     from app.db.connection import MEMORY_DB
-    conn = sqlite3.connect(MEMORY_DB)
+    conn = sqlite3.connect(MEMORY_DB, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
         id        TEXT PRIMARY KEY,
         kind      TEXT NOT NULL,
@@ -49,6 +50,18 @@ def _db() -> sqlite3.Connection:
         username  TEXT)""")
     conn.commit()
     return conn
+
+
+def _retry(fn, attempts: int = 3, delay: float = 0.4):
+    """SQLite 写入重试（Windows WAL + 杀毒/索引服务短暂锁文件的噪声容错）。"""
+    last = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            last = exc
+            time.sleep(delay * (i + 1))
+    raise last
 
 
 def recover_interrupted() -> int:
@@ -73,17 +86,20 @@ def _load_logs(row: sqlite3.Row) -> list[dict]:
 
 
 def _append_log(job_id: str, line: str, cls: str) -> None:
-    conn = _db()
-    try:
-        row = conn.execute("SELECT logs FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        logs = _load_logs(row) if row else []
-        logs.append({"line": str(line), "cls": cls, "ts": time.time()})
-        logs = logs[-MAX_LOGS_PER_JOB:]
-        conn.execute("UPDATE jobs SET logs = ? WHERE id = ?",
-                     (json.dumps(logs, ensure_ascii=False), job_id))
-        conn.commit()
-    finally:
-        conn.close()
+    def _write() -> None:
+        conn = _db()
+        try:
+            row = conn.execute(
+                "SELECT logs FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            logs = _load_logs(row) if row else []
+            logs.append({"line": str(line), "cls": cls, "ts": time.time()})
+            logs = logs[-MAX_LOGS_PER_JOB:]
+            conn.execute("UPDATE jobs SET logs = ? WHERE id = ?",
+                         (json.dumps(logs, ensure_ascii=False), job_id))
+            conn.commit()
+        finally:
+            conn.close()
+    _retry(_write)
 
 
 def start(fn, *args, kind: str = "后台任务", target: str = "") -> str:
