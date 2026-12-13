@@ -68,16 +68,17 @@ export function donutOption(data, centerText = "") {
   const c = chartColors();
   return {
     tooltip: { trigger: "item", formatter: "{b}: {c} ({d}%)" },
-    // 图例固定底部一行/两行；环形缩小并上移，任何容器尺寸下都不与图例重叠
-    legend: { bottom: 0, itemWidth: 10, itemHeight: 8, itemGap: 10,
+    // scroll 型图例：窄容器放不下时自动分页，文字永不互相压字；环形上移让位
+    legend: { type: "scroll", bottom: 0, itemWidth: 10, itemHeight: 8, itemGap: 8,
+              padding: [4, 8],
               textStyle: { color: c.text2, fontSize: 11 } },
     series: [{
-      type: "pie", radius: ["36%", "56%"], center: ["50%", "40%"],
+      type: "pie", radius: ["34%", "52%"], center: ["50%", "38%"],
       label: { show: false }, data,
       itemStyle: { borderColor: c.axis, borderWidth: 1 },
     }],
     graphic: centerText ? [{
-      type: "text", left: "center", top: "36%",
+      type: "text", left: "center", top: "33%",
       style: { text: centerText, fill: c.text, fontSize: 20, fontWeight: 700 },
     }] : [],
   };
