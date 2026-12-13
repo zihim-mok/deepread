@@ -23,6 +23,20 @@ STOCK_LIST_CACHE = DOWNLOADS / "cninfo_stock_list.json"
 CATEGORIES = ("category_ndbg_szsh;category_bndbg_szsh;"
               "category_sjdbg_szsh;category_yjdbg_szsh")
 
+# V2.2 扩展类别：业绩预告/快报、权益分派（分红回购）、股权激励、ESG
+CATEGORY_MAP = {
+    "periodic":  CATEGORIES,
+    "forecast":  "category_yjygjxz_szsh;category_yjkb_szsh",   # 业绩预告/快报
+    "dividend":  "category_qyfpxzcs_szsh",                     # 权益分派（分红/回购实施）
+    "incentive": "category_gqjl_szsh",                         # 股权激励
+    "esg":       "category_esg_szsh",                          # ESG/可持续发展
+}
+# 关键词检索类（无稳定类别号，用 searchkey）
+KEYWORD_TYPES = {
+    "ir_activity": "投资者关系活动记录表",
+    "inquiry":     "问询函",
+}
+
 
 def _post_form(url: str, form: dict, timeout: int = 20) -> dict:
     body = urllib.parse.urlencode(form).encode()
@@ -30,6 +44,83 @@ def _post_form(url: str, form: dict, timeout: int = 20) -> dict:
         **UA, "Content-Type": "application/x-www-form-urlencoded"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _query_announcements(code: str, org: str, column: str, category: str,
+                         searchkey: str, begin: str, end: str,
+                         max_items: int, log=None) -> list[dict]:
+    """巨潮公告查询（分页）：返回 [{announce_id, title, pub_date, adjunct}]。"""
+    _log = log or (lambda *a, **k: None)
+    out: list[dict] = []
+    seen: set[str] = set()
+    for page_num in range(1, 8):  # 上限 7 页防失控
+        data = _post_form(
+            "http://www.cninfo.com.cn/new/hisAnnouncement/query",
+            {"pageNum": page_num, "pageSize": 30, "column": column,
+             "tabName": "fulltext", "plate": "", "stock": f"{code},{org}",
+             "searchkey": searchkey, "secid": "", "category": category,
+             "trade": "", "seDate": f"{begin}~{end}", "sortName": "",
+             "sortType": "", "isHLtitle": "true"})
+        anns = data.get("announcements") or []
+        if not anns:
+            break
+        for a in anns:
+            title = _clean_title(a.get("announcementTitle"))
+            adjunct = a.get("adjunctUrl") or ""
+            aid = (a.get("announcementId") or adjunct.split("/")[-1].split(".")[0])
+            if not title or not adjunct or _skip_title(title):
+                continue
+            if aid in seen:
+                continue
+            seen.add(aid)
+            ts = a.get("announcementTime")
+            pub = (datetime.datetime.fromtimestamp(ts / 1000).date().isoformat()
+                   if isinstance(ts, (int, float)) else "")
+            out.append({"announce_id": str(aid), "title": title,
+                        "pub_date": pub, "adjunct": adjunct})
+            if len(out) >= max_items:
+                return out
+        _log(f"巨潮第 {page_num} 页: 累计 {len(out)} 份")
+        time.sleep(0.5)
+    return out
+
+
+def list_periodic_reports(code: str, max_reports: int = 2,
+                          begin: str = "2024-01-01") -> list[dict]:
+    """定期报告列表（真实公开数据）。返回 [{announce_id, title, pub_date}]。"""
+    org = _org_id(code)
+    if not org:
+        return []
+    column = "sse" if code.startswith(("6", "9", "688")) else "szse"
+    end = datetime.date.today().isoformat()
+    rows = _query_announcements(code, org, column, CATEGORIES, "", begin, end,
+                                max_reports)
+    time.sleep(0.5)
+    return rows
+
+
+def list_announcements(code: str, doc_type: str, max_items: int = 10,
+                       begin: str = "2022-01-01") -> list[dict]:
+    """按类型采集扩展公告（业绩预告/分红/激励/ESG/调研/问询函）。
+
+    doc_type ∈ CATEGORY_MAP ∪ KEYWORD_TYPES；返回 [{announce_id, title, pub_date, adjunct, doc_type}]。
+    """
+    org = _org_id(code)
+    if not org:
+        return []
+    column = "sse" if code.startswith(("6", "9", "688")) else "szse"
+    end = datetime.date.today().isoformat()
+    if doc_type in CATEGORY_MAP:
+        rows = _query_announcements(code, org, column, CATEGORY_MAP[doc_type],
+                                    "", begin, end, max_items)
+    elif doc_type in KEYWORD_TYPES:
+        rows = _query_announcements(code, org, column, "",
+                                    KEYWORD_TYPES[doc_type], begin, end, max_items)
+        # 关键词检索可能带出回复类噪声，过滤明显非正文版本已由 _skip_title 兜底
+    else:
+        return []
+    time.sleep(0.5)
+    return [{**r, "doc_type": doc_type} for r in rows]
 
 
 def _org_id(code: str) -> str | None:
@@ -59,39 +150,6 @@ def _skip_title(title: str) -> bool:
     """过滤摘要/英文版/废止/意见回复等非正文版本。"""
     return any(k in title for k in ("摘要", "英文", "已取消", "意见", "提示公告",
                                     "公告格式", "H股", "H 股"))
-
-
-def list_periodic_reports(code: str, max_reports: int = 2,
-                          begin: str = "2024-01-01") -> list[dict]:
-    """定期报告列表（真实公开数据）。返回 [{announce_id, title, pub_date}]。"""
-    org = _org_id(code)
-    if not org:
-        return []
-    column = "sse" if code.startswith(("6", "9", "688")) else "szse"
-    end = datetime.date.today().isoformat()
-    data = _post_form(
-        "http://www.cninfo.com.cn/new/hisAnnouncement/query",
-        {"pageNum": 1, "pageSize": 30, "column": column, "tabName": "fulltext",
-         "plate": "", "stock": f"{code},{org}", "searchkey": "", "secid": "",
-         "category": CATEGORIES, "trade": "",
-         "seDate": f"{begin}~{end}", "sortName": "", "sortType": "",
-         "isHLtitle": "true"})
-    out = []
-    for a in data.get("announcements") or []:
-        title = _clean_title(a.get("announcementTitle"))
-        adjunct = a.get("adjunctUrl") or ""
-        aid = (a.get("announcementId") or adjunct.split("/")[-1].split(".")[0])
-        if not title or not adjunct or _skip_title(title):
-            continue
-        ts = a.get("announcementTime")
-        pub = (datetime.datetime.fromtimestamp(ts / 1000).date().isoformat()
-               if isinstance(ts, (int, float)) else "")
-        out.append({"announce_id": str(aid), "title": title,
-                    "pub_date": pub, "adjunct": adjunct})
-        if len(out) >= max_reports:
-            break
-    time.sleep(0.5)
-    return out
 
 
 def download_pdf(announce_id: str, adjunct: str | None = None,

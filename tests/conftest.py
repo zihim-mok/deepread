@@ -20,6 +20,21 @@ os.environ.pop("DEEPSEEK_API_KEY", None)  # 测试绝不调用付费 LLM
 
 import pytest  # noqa: E402
 
+# 测试库 schema + 幂等列迁移（与 app 启动同路径）
+from app.db.connection import ensure_data_dir, get_materials_conn  # noqa: E402
+from app.db.migrate import migrate_sources  # noqa: E402
+from app.db.seed import _apply_schema  # noqa: E402
+import sqlite3  # noqa: E402
+
+ensure_data_dir()
+try:
+    from app.db.connection import MEMORY_DB
+    _apply_schema(get_materials_conn(), "materials_schema.sql")
+    _apply_schema(sqlite3.connect(MEMORY_DB), "memory_schema.sql")
+    migrate_sources()
+except Exception:
+    pass  # 个别测试自建库时再迁移
+
 
 @pytest.fixture()
 def client():

@@ -173,6 +173,11 @@ export async function renderAssistant(view, ctx) {
 // ---- 任务中心 ----
 export async function renderTasks(view, ctx) {
   ctx.setCrumb([{ label: t("nav_tasks"), hash: "#/tasks" }]);
+  const STATUS_LABEL = {
+    queued: ["排队中", ""], running: [t("running"), ""],
+    done: [t("doneTag"), "ok"], failed: [t("failedTag"), "bad"],
+    interrupted: ["服务重启中断", "bad"], canceled: ["已取消", ""],
+  };
   view.innerHTML = `
     <div class="dash-hero"><h1>${esc(t("tasksTitle"))}</h1><span class="sub">${esc(t("tasksSub"))}</span></div>
     <div class="card" style="margin-bottom:14px"><div class="card-h"><h3>${esc(t("taskCenter"))}</h3>
@@ -181,21 +186,31 @@ export async function renderTasks(view, ctx) {
     <div class="card"><div class="card-h"><h3>${esc(t("qualityPanel"))} · ${esc(t("devMetrics"))}</h3></div>
       <div id="tkMetrics" class="card-b"></div></div>`;
   document.getElementById("tkNew").addEventListener("click", () => newResearchDialog());
-  let stopPoll = null;
   const load = async () => {
     try {
       const jobs = await api.get("/api/jobs?limit=15");
-      document.getElementById("tkList").innerHTML = jobs.length ? jobs.map((j) => `
+      document.getElementById("tkList").innerHTML = jobs.length ? jobs.map((j) => {
+        const [label, cls] = STATUS_LABEL[j.status] || [j.status, ""];
+        const active = j.status === "queued" || j.status === "running";
+        return `
         <div class="feed-item" style="padding:12px 18px">
-          <i data-lucide="${j.done ? (j.error ? "x-circle" : "check-circle-2") : "loader"}"
-             style="color:${j.done ? (j.error ? "var(--bad)" : "var(--ok)") : "var(--teal)"}"></i>
+          <i data-lucide="${active ? "loader" : j.error ? "x-circle" : "check-circle-2"}"
+             style="color:${active ? "var(--teal)" : j.error ? "var(--bad)" : "var(--ok)"}"></i>
           <div style="min-width:0;flex:1">
-            <div><b>${esc(j.kind)}</b> <span class="tag ${j.done ? (j.error ? "bad" : "ok") : ""}">${j.done ? (j.error ? esc(t("failedTag")) : esc(t("doneTag"))) : esc(t("running"))}</span></div>
+            <div><b>${esc(j.kind)}</b> <span class="tag ${cls}">${esc(label)}</span>
+              ${j.error ? `<span style="color:var(--bad);font-size:.76rem;margin-left:6px">${esc(String(j.error).slice(0, 60))}</span>` : ""}</div>
             <div style="color:var(--text-3);font-size:.78rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(j.last_line || "")}</div>
           </div>
+          ${active ? `<button class="btn ghost sm" data-cancel="${esc(j.id)}">取消</button>` : ""}
           <span class="t mono">${j.started ? new Date(j.started * 1000).toLocaleTimeString() : ""}</span>
-        </div>`).join("") : emptyState("list-checks", "noTasks");
+        </div>`;
+      }).join("") : emptyState("list-checks", "noTasks");
       icons();
+      document.querySelectorAll("[data-cancel]").forEach((b) =>
+        b.addEventListener("click", async () => {
+          try { await api.post(`/api/job/${b.dataset.cancel}/cancel`); toast("已请求取消"); load(); }
+          catch (err) { toast(err.message, "err"); }
+        }));
     } catch (err) {
       document.getElementById("tkList").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
     }
@@ -226,6 +241,8 @@ export async function renderSettings(view, ctx) {
   const fs = [["s", "小"], ["m", "中"], ["l", "大"]];
   view.innerHTML = `
     <div class="dash-hero"><h1>${esc(t("setTitle"))}</h1></div>
+    <div class="card" style="margin-bottom:14px"><div class="card-h"><h3><i data-lucide="database"></i> 数据管理</h3></div>
+      <div id="setData" class="card-b"><div class="skeleton" style="height:60px"></div></div></div>
     <div class="grid cols-3">
       <section class="card"><div class="card-h"><h3>${esc(t("setLang"))}</h3></div><div class="card-b">
         ${langs.map(([k, label]) => `<button class="btn ghost sm" data-lang="${k}" style="margin:0 6px 6px 0">${label}</button>`).join("")}
@@ -237,6 +254,29 @@ export async function renderSettings(view, ctx) {
       <section class="card"><div class="card-h"><h3>${esc(t("setAbout"))}</h3></div>
         <div class="card-b" style="font-size:.84rem;color:var(--text-2);line-height:1.7">${esc(t("aboutText"))}</div></section>
     </div>`;
+  // 数据管理：知识库规模 + 缓存占用 + 待处理量
+  api.get("/api/data_stats").then((s) => {
+    const st = s.storage || {};
+    const dist = (st.by_status || []).map((d) =>
+      `<span class="tag" style="margin:0 4px 4px 0">${esc(d.status || "—")} ${d.n}</span>`).join("");
+    document.getElementById("setData").innerHTML = `
+      <div class="kpi-grid">
+        <div class="kpi"><div class="v num">${s.companies}</div><div class="k">覆盖公司</div></div>
+        <div class="kpi"><div class="v num">${s.documents}</div><div class="k">文档总数</div></div>
+        <div class="kpi"><div class="v num">${s.indexed_docs}<span class="unit">/${s.documents}</span></div><div class="k">全文索引覆盖</div></div>
+        <div class="kpi"><div class="v num">${(s.pages || 0).toLocaleString()}</div><div class="k">索引页数</div></div>
+        <div class="kpi"><div class="v num">${((st.disk_size || 0) / 1048576).toFixed(1)}<span class="unit">MB</span></div><div class="k">PDF 缓存</div></div>
+        <div class="kpi"><div class="v num">${(s.tokens || 0).toLocaleString()}</div><div class="k">累计 Token</div></div>
+      </div>
+      <div style="margin-top:10px;font-size:.8rem;color:var(--text-3)">
+        按来源: ${s.by_source.map((x) => `${esc(x.source)} ${x.n}`).join(" · ") || "—"}<br>
+        状态分布: ${dist || "—"}<br>
+        待下载 ${s.pending_download} 份 · 待深读 ${s.pending_deepread} 份
+      </div>`;
+    icons();
+  }).catch((err) => {
+    document.getElementById("setData").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  });
   view.querySelectorAll("[data-lang]").forEach((b) => b.addEventListener("click", () => {
     setLang(b.dataset.lang);
     toast("✓ " + b.textContent);

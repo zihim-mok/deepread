@@ -34,6 +34,11 @@ _apply_schema(sqlite3.connect(MEMORY_DB), "memory_schema.sql")
 # V2.2 阶段1：种子用户（demo + 可选 admin）
 auth.seed_users()
 
+# V2.2 阶段2：任务持久化 —— 重启后把遗留 running/queued 标记为 interrupted
+from app.pipeline import jobs as jobs_mod
+
+_recovered_jobs = jobs_mod.recover_interrupted()
+
 
 def _migrate_fts_tokenizer() -> None:
     """FTS5 tokenizer 迁移：旧 unicode61 对中文整句是单 token，检索不可用；
@@ -157,6 +162,7 @@ class GlobalChatBody(BaseModel):
 class ResearchBody(BaseModel):
     query: str
     max_reports: int = 2
+    mode: str | None = None  # V2.2: quick/standard/deep（优先于 max_reports 推断）
 
 
 def _rows(conn, sql: str, params: tuple = ()) -> list[dict]:
@@ -187,13 +193,50 @@ def start_research(body: ResearchBody):
     """输入股票名/代码 → 后台研究任务（抓真实研报 → DeepSeek 抽取 → 落库）。
 
     分钟级任务，立即返回 job_id，前端轮询 GET /api/job/{id} 拿实时进度。
+    V2.2：支持研究模式（quick/standard/deep），max_reports 语义保留为
+    深读预算上限（老前端兼容）。
     """
     q = body.query.strip()
     if not q:
         raise HTTPException(422, "query is empty")
     mr = max(1, min(body.max_reports, 4))
+    mode = getattr(body, "mode", None) or ("quick" if mr <= 2 else "standard")
     job_id = jobs.start(lambda log: research.run_research(q, mr, log),
-                        kind=f"研究 {q}")
+                        kind=f"研究 {q}", target=q)
+    return {"job_id": job_id}
+
+
+class CollectBody(BaseModel):
+    query: str
+    mode: str = "standard"          # quick / standard / deep
+    years: int | None = None        # 覆盖模式默认年限
+    deepread: int | None = None     # 覆盖 L2 深读预算
+    doc_types: list[str] | None = None  # 公告子类型筛选
+
+
+@app.post("/api/collect")
+def start_collect(body: CollectBody):
+    """V2.2 分层采集：L0 登记 → L1 下载+全文索引 → L2 预算深读。零硬编码数量。"""
+    q = body.query.strip()
+    if not q:
+        raise HTTPException(422, "query is empty")
+    if body.mode not in research.MODES:
+        raise HTTPException(422, f"mode 必须是 {list(research.MODES)}")
+    types = tuple(body.doc_types) if body.doc_types else research.EXTRA_DOC_TYPES
+    job_id = jobs.start(
+        lambda log: research.run_collection(q, body.mode, log,
+                                            years=body.years, deepread=body.deepread,
+                                            doc_types=types),
+        kind=f"采集 {q}（{body.mode}）", target=f"{q}:{body.mode}")
+    return {"job_id": job_id}
+
+
+@app.post("/api/company/{code}/batch_download")
+def batch_download(code: str):
+    """L1 批量下载 + 全文索引（零 LLM）。"""
+    _check_company(code)
+    job_id = jobs.start(lambda log: research.collect_l1(code, log),
+                        kind=f"批量下载 {code}", target=code)
     return {"job_id": job_id}
 
 
@@ -839,8 +882,28 @@ def backfill_history(code: str, body: dict):
 
 @app.get("/api/jobs")
 def list_jobs(limit: int = 20):
-    """任务中心：最近后台任务（研究/批量深读）状态。"""
+    """任务中心：最近后台任务状态（SQLite 持久化，重启不丢）。"""
     return jobs.list_jobs(limit)
+
+
+@app.post("/api/job/{job_id}/cancel")
+def cancel_job(job_id: str):
+    if not jobs.cancel(job_id):
+        raise HTTPException(422, "任务已结束或不存在")
+    return {"ok": True}
+
+
+@app.get("/api/company/{code}/coverage")
+def company_coverage(code: str):
+    """数据覆盖矩阵：公司 × 年份 × 材料类型（Dashboard/数据管理页用）。"""
+    _check_company(code)
+    return research.coverage_matrix(code)
+
+
+@app.get("/api/data_stats")
+def data_stats():
+    """知识库规模总览：公司/文档/页数/Token/缓存分布/待处理量。"""
+    return research.knowledge_stats()
 
 
 @app.get("/api/recent_activity")

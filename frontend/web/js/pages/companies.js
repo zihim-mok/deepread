@@ -115,16 +115,26 @@ export async function renderCompanies(view, ctx) {
   paint();
 }
 
-// 新建研究弹窗：输入名称/代码 → 后台任务
+// 新建研究弹窗：输入名称/代码 → 后台任务（V2.2 三种研究模式）
 export function newResearchDialog(onDone) {
   import("../ui.js").then(({ modal }) => {
     modal(t("newResearch"), `
       <div style="display:flex;gap:10px;margin-bottom:12px">
         <input id="nrQuery" placeholder="${esc(t("searchPh"))}" style="flex:1;padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)">
-        <select id="nrDepth" style="padding:9px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)">
-          <option value="2">2 ${esc(t("colMaterials"))}</option>
-          <option value="3">3</option><option value="4">4</option>
+      </div>
+      <div style="display:flex;gap:10px;margin-bottom:12px">
+        <select id="nrMode" style="flex:1;padding:9px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)">
+          <option value="quick">快速研究 · 约12份 · 近1年</option>
+          <option value="standard" selected>标准研究 · 约35份 · 近3年</option>
+          <option value="deep">深度研究 · 约70份 · 近5年</option>
+          <option value="custom">自定义…</option>
         </select>
+      </div>
+      <div id="nrCustom" hidden style="display:flex;gap:10px;margin-bottom:12px">
+        <label style="font-size:.8rem;color:var(--text-3);align-self:center">年限</label>
+        <input id="nrYears" type="number" min="1" max="5" value="3" style="width:64px;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)">
+        <label style="font-size:.8rem;color:var(--text-3);align-self:center">深读预算</label>
+        <input id="nrDeepread" type="number" min="0" max="8" value="5" style="width:64px;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)">
       </div>
       <div id="nrSug" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px"></div>
       <div id="nrLog" class="mono" style="font-size:.78rem;max-height:220px;overflow:auto;background:var(--surface-2);border-radius:8px;padding:10px;display:none"></div>
@@ -134,6 +144,9 @@ export function newResearchDialog(onDone) {
       </div>`, (mask, close) => {
       const input = mask.querySelector("#nrQuery");
       const sug = mask.querySelector("#nrSug");
+      const modeSel = mask.querySelector("#nrMode");
+      modeSel.addEventListener("change", () =>
+        mask.querySelector("#nrCustom").hidden = modeSel.value !== "custom");
       input.focus();
       // 输入联想（东财 suggest）
       let sugTimer;
@@ -157,8 +170,17 @@ export function newResearchDialog(onDone) {
         const go = mask.querySelector("#nrGo");
         go.disabled = true;
         mask.querySelector("#nrHint").textContent = t("loading");
+        const mode = modeSel.value;
+        const payload = { query: q };
+        if (mode === "custom") {
+          payload.mode = "standard";
+          payload.years = +mask.querySelector("#nrYears").value || 3;
+          payload.deepread = +mask.querySelector("#nrDeepread").value;
+        } else {
+          payload.mode = mode;
+        }
         try {
-          const { job_id } = await api.post("/api/research", { query: q, max_reports: +mask.querySelector("#nrDepth").value });
+          const { job_id } = await api.post("/api/collect", payload);
           const log = mask.querySelector("#nrLog");
           log.style.display = "block";
           const stop = poll(job_id, log, mask.querySelector("#nrHint"), () => {

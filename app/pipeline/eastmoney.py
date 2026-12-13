@@ -142,15 +142,16 @@ def fetch_sector(code: str) -> str | None:
 
 
 def list_reports(code: str, max_reports: int = 8,
-                 begin: str = "2024-01-01", end: str | None = None) -> list[dict]:
-    """个股研报列表（真实公开数据）。返回 [{info_code, title, org, pub_date, rating}]。"""
+                 begin: str = "2024-01-01", end: str | None = None,
+                 page: int = 1) -> list[dict]:
+    """个股研报列表（真实公开数据），支持分页。返回 [{info_code, title, org, pub_date, rating}]。"""
     if end is None:  # 默认抓到"今天+1年"，避免硬编码日期随时间失效
         import datetime
         end = (datetime.date.today() + datetime.timedelta(days=365)).isoformat()
     url = (
         "https://reportapi.eastmoney.com/report/list?pageSize="
-        + str(max_reports)
-        + f"&beginTime={begin}&endTime={end}&pageNo=1&qType=0&code={code}"
+        + str(max(1, min(max_reports, 100)))
+        + f"&beginTime={begin}&endTime={end}&pageNo={max(1, page)}&qType=0&code={code}"
     )
     data = _get_json(url)
     out = []
@@ -168,6 +169,29 @@ def list_reports(code: str, max_reports: int = 8,
             "author": (r.get("researcher") or "").strip() or None,
         })
     return out
+
+
+def list_reports_paged(code: str, target: int = 30,
+                       begin: str = "2022-01-01", page_size: int = 30,
+                       log=None) -> list[dict]:
+    """翻页采集研报直到目标数量或翻完（历史补充能力：不再只有第一页）。
+
+    返回按 pub_date 去重后的列表；页间 0.5s 限速；最多翻 6 页防失控。
+    """
+    _log = log or (lambda *a, **k: None)
+    seen: dict[str, dict] = {}
+    for page in range(1, 7):
+        rows = list_reports(code, page_size, begin=begin, page=page)
+        if not rows:
+            break
+        for r in rows:
+            seen.setdefault(r["info_code"], r)
+        _log(f"研报第 {page} 页: 累计 {len(seen)} 份")
+        if len(seen) >= target or len(rows) < page_size:
+            break
+        time.sleep(0.5)
+    out = sorted(seen.values(), key=lambda r: r["pub_date"], reverse=True)
+    return out[:max(target, 0)] if target else out
 
 
 def _fetch_pdf(url: str) -> bytes | None:

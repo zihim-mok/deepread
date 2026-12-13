@@ -26,6 +26,8 @@ _NEW_COLUMNS = [
     ("documents", "pdf_size", "INTEGER"),     # 缓存文件字节数
     ("documents", "pdf_hash", "TEXT"),        # sha256 前 32 位（去重/完整性）
     ("documents", "downloaded_at", "TEXT"),   # 最近一次 PDF 落盘时间
+    # V2.2 阶段2：扩展公告子类型（forecast/dividend/incentive/esg/ir_activity/inquiry）
+    ("documents", "doc_type", "TEXT"),
 ]
 
 

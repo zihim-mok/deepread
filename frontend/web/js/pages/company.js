@@ -15,6 +15,7 @@ const TABS = [
   ["promises", "tabPromises", "shield-check"],
   ["brokers", "tabBrokers", "landmark"],
   ["materials", "tabMaterials", "folder-open"],
+  ["coverage", "数据覆盖", "grid-3x3"],
   ["chat", "tabChat", "sparkles"],
 ];
 
@@ -70,8 +71,71 @@ export async function renderCompany(view, ctx) {
   const painters = {
     overview: paintOverview, financial: paintFinancial, promises: paintPromises,
     brokers: paintBrokers, materials: paintMaterials, chat: paintChat,
+    coverage: paintCoverage,
   };
   await (painters[tab] || paintOverview)(body, code, st, ctx);
+}
+
+// ---- Tab: 数据覆盖矩阵（V2.2）----
+async function paintCoverage(body, code) {
+  body.innerHTML = `
+    <div class="card" style="margin-bottom:14px"><div class="card-h">
+      <h3>数据覆盖矩阵</h3>
+      <div class="spacer" style="display:flex;gap:8px">
+        <button class="btn ghost sm" id="covBatchDl"><i data-lucide="download"></i> 批量下载+索引（不耗 AI）</button>
+        <button class="btn ghost sm" id="covDeepread"><i data-lucide="sparkles"></i> 补充深读（耗 AI）</button>
+      </div></div>
+      <div id="covMatrix" class="card-b"><div class="skeleton" style="height:120px"></div></div></div>
+    <div class="card"><div class="card-h"><h3>采集进度</h3></div><div id="covJobLog" class="mono"
+      style="font-size:.76rem;max-height:220px;overflow:auto;background:var(--surface-2);border-radius:8px;padding:10px"></div></div>`;
+  icons();
+  const TYPE_LABEL = {
+    periodic_report: "定期报告", broker_report: "券商研报", announcement: "公告",
+    forecast: "业绩预告/快报", dividend: "分红回购", incentive: "股权激励",
+    esg: "ESG", ir_activity: "调研记录", inquiry: "问询函",
+  };
+  let jobId = null;
+  const paintMatrix = (cov) => {
+    const types = cov.types || [];
+    const head = `<th>年份</th>` + types.map((x) => `<th>${esc(TYPE_LABEL[x] || x)}</th>`).join("");
+    const rowsHtml = (cov.years || []).map((y) =>
+      `<tr><td><b>${esc(y)}</b></td>` + types.map((x) => {
+        const n = (cov.matrix[y] || {})[x] || 0;
+        return `<td class="${n ? "" : "dim"}" style="color:${n ? "var(--ok)" : "var(--text-3)"}">${n || "—"}</td>`;
+      }).join("") + `</tr>`).join("");
+    document.getElementById("covMatrix").innerHTML = cov.years?.length ? `
+      <div class="table-wrap"><table class="data"><thead><tr>${head}</tr></thead><tbody>${rowsHtml}</tbody></table></div>
+      <div style="font-size:.76rem;color:var(--text-3);margin-top:8px">— 表示该年该类材料缺失，可用上方按钮或采集流程补充</div>`
+      : emptyState("grid-3x3", "empty");
+    icons();
+  };
+  api.get(`/api/company/${code}/coverage`).then(paintMatrix)
+    .catch(() => { document.getElementById("covMatrix").innerHTML = emptyState("grid-3x3", "empty"); icons(); });
+  const log = document.getElementById("covJobLog");
+  const runJob = async (url, payload) => {
+    try {
+      const r = await api.post(url, payload || {});
+      jobId = r.job_id;
+      toast("任务已启动");
+    } catch (err) { toast(err.message, "err"); }
+  };
+  document.getElementById("covBatchDl").onclick = () => runJob(`/api/company/${code}/batch_download`);
+  document.getElementById("covDeepread").onclick = () => runJob(`/api/company/${code}/process_all`);
+  // 任务日志轮询
+  const timer = setInterval(async () => {
+    if (!jobId || !document.body.contains(body)) return clearInterval(timer);
+    try {
+      const j = await api.get(`/api/job/${jobId}`);
+      log.innerHTML = j.logs.slice(-40).map((l) =>
+        `<div style="color:${l.cls === "err" ? "var(--bad)" : l.cls === "ok" ? "var(--ok)" : "inherit"}">${esc(l.line)}</div>`).join("");
+      log.scrollTop = log.scrollHeight;
+      if (j.done) {
+        clearInterval(timer);
+        log.insertAdjacentHTML("beforeend", `<div style="color:var(--ok)">■ 完成</div>`);
+        api.get(`/api/company/${code}/coverage`).then(paintMatrix).catch(() => {});
+      }
+    } catch { /* keep */ }
+  }, 1500);
 }
 
 // ---- Tab: 公司概览 ----
