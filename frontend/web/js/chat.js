@@ -10,11 +10,13 @@ import { renderMarkdown, bindCitations, prepareCites } from "./md.js";
 /**
  * mountChat(el, opts)
  *  opts.code         公司代码（公司模式）
+ *  opts.docId        限定单文档范围（Reader 模式）
  *  opts.sessionId    初始会话 id（可空）
  *  opts.chips        预设问题数组
  *  opts.getStore     () => ({sessionId, messages}) 持久到页面级状态（切 Tab 不丢）
  *  opts.setStore     (s) => void
  *  opts.onNavigate   ({docId, page, materialId}) 引用跳转回调（缺省开阅读器）
+ *  opts.onSessionLoaded (session) 会话恢复回调（助手页标题联动）
  */
 export function mountChat(el, opts = {}) {
   const st = opts.getStore() || { sessionId: null, messages: [] };
@@ -25,6 +27,7 @@ export function mountChat(el, opts = {}) {
     <div class="chips" id="chChips"></div>
     <div class="chat-log" id="chLog"></div>
     <div class="chat-input-row">
+      <select id="chModel" title="当前模型" style="max-width:190px;padding:6px 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:.78rem"></select>
       <textarea id="chInput" rows="1" placeholder="${esc(t("chatPlaceholder"))}"></textarea>
       <button class="btn teal" id="chSend"><i data-lucide="send-horizontal"></i></button>
     </div>`;
@@ -33,6 +36,33 @@ export function mountChat(el, opts = {}) {
   const input = el.querySelector("#chInput");
   const sendBtn = el.querySelector("#chSend");
   const chips = el.querySelector("#chChips");
+  const modelSel = el.querySelector("#chModel");
+
+  // 模型选择器（BYOK）：系统默认 + 用户自有配置，切换即生效
+  async function initModelSelector() {
+    try {
+      const cur = await api.get("/api/llm/current?task=chat");
+      const optsList = [];
+      optsList.push({ id: "", label: `系统默认 · ${cur.system_model || cur.model || "—"}` });
+      for (const p of cur.profiles || []) {
+        optsList.push({ id: String(p.id), label: `${p.name} · ${p.model}` });
+      }
+      modelSel.innerHTML = optsList.map((o) =>
+        `<option value="${esc(o.id)}">${esc(o.label)}</option>`).join("");
+      modelSel.value = cur.profile_id ? String(cur.profile_id) : "";
+      if (!(cur.profiles || []).length && !cur.configured) {
+        modelSel.innerHTML = `<option value="">未配置模型</option>`;
+      }
+      modelSel.onchange = async () => {
+        try {
+          await api.post("/api/llm/assign",
+            { task: "chat", profile_id: modelSel.value || null });
+          toast(modelSel.value ? "✓ 已切换模型" : "✓ 已切回系统默认");
+        } catch (err) { toast(err.message, "err"); }
+      };
+    } catch { modelSel.innerHTML = `<option value="">—</option>`; }
+  }
+  initModelSelector();
 
   function renderChips() {
     const list = opts.chips || [t("chip1"), t("chip2"), t("chip3")];
@@ -151,9 +181,15 @@ export function mountChat(el, opts = {}) {
     try {
       let data;
       if (opts.code) {
-        data = await api.post(`/api/company/${opts.code}/chat`, { question: q, session_id: st.sessionId });
+        data = await api.post(`/api/company/${opts.code}/chat`, {
+          question: q, session_id: st.sessionId,
+          doc_id: opts.docId || null,
+        });
       } else {
-        data = await api.post("/api/chat/global", { question: q });
+        // V2.2：全局助手带 session_id 实现连续对话
+        data = await api.post("/api/chat/global", {
+          question: q, session_id: st.sessionId,
+        });
       }
       st.messages.pop();
       if (data.type === "research") {
@@ -192,48 +228,48 @@ export function mountChat(el, opts = {}) {
   }
 
   async function restoreHistory() {
-    // 服务端会话恢复（刷新后引用仍可用）：历史消息无 citations，
-    // 客户端从正文里的 m_ 引用 + 公司材料清单重建（页码来自原文标注，
-    // 阅读器打开即为真相；重建引用标注 rebuilt 以示区别）。
-    if (!opts.code || st.messages.length) return;
+    // 服务端会话恢复：优先用 V2.2 结构化持久化引用（session_messages
+    // 直接带 citations JSON），旧消息再走正文重建兜底。
+    if (st.messages.length) return;
+    // 全局助手：恢复用户最近一个会话（真会话，不是最近提问列表）
+    if (!opts.code) {
+      if (st.loadSessionId) {
+        await loadSessionById(st.loadSessionId);
+      } else {
+        try {
+          const list = await api.get("/api/sessions?include_archived=false");
+          if (list.length) await loadSessionById(list[0].id);
+        } catch { /* 无会话 */ }
+      }
+      return;
+    }
     try {
       const h = await api.get(`/api/company/${opts.code}/chat/history`);
       if (h.session_id && (h.messages || []).length) {
         st.sessionId = h.session_id;
-        let mats = [];
-        try {
-          mats = await api.get(`/api/company/${opts.code}/materials`);
-        } catch { /* 引用重建失败时历史消息保留原文 */ }
-        const byMid = {};
-        for (const m of mats) byMid[m.material_id] = m;
-        st.messages = h.messages.map((m) => {
-          if (m.role !== "assistant") {
-            return { role: "user", content: m.content };
-          }
-          const citations = [];
-          const seen = new Set();
-          for (const match of (m.content || "").matchAll(/\[?(m_[A-Za-z0-9_]+)(?:[^\]\n]{0,40}?第\s*(\d{1,4})\s*页)?\]?/g)) {
-            const midRaw = match[1];
-            const mid = (midRaw.match(/^p_(m_[A-Za-z0-9]+)_\d+$/) || [])[1] || midRaw;
-            const info = byMid[mid];
-            if (!info || seen.has(mid)) continue;
-            seen.add(mid);
-            const pages = match[2] ? [Math.min(+match[2], info.pages || 9999)] : [];
-            citations.push({
-              material_id: mid, doc_id: info.doc_id, title: info.title,
-              broker: info.broker, pub_date: info.pub_date, pages,
-              rebuilt: true,
-            });
-          }
-          return {
-            role: "assistant", content: m.content,
-            meta: m.meta ? { mode: m.meta.mode, tokens: m.meta.tokens } : null,
-            citations,
-          };
-        });
+        st.messages = h.messages.map((m) => ({
+          role: m.role, content: m.content,
+          meta: null, citations: [], rebuilt: true,
+        }));
         paint();
       }
     } catch { /* 无历史 */ }
+  }
+
+  // V2.2：按会话 id 恢复（结构化引用直接可用，不再从正文猜）
+  async function loadSessionById(sid) {
+    try {
+      const d = await api.get(`/api/sessions/${sid}`);
+      if (!d || !d.messages?.length) return;
+      st.sessionId = sid;
+      st.messages = d.messages.map((m) => ({
+        role: m.role, content: m.content,
+        meta: m.meta || null, citations: m.citations || [],
+        model: m.model,
+      }));
+      if (opts.onSessionLoaded) opts.onSessionLoaded(d.session);
+      paint();
+    } catch { /* 会话不存在 */ }
   }
 
   renderChips();
@@ -243,5 +279,10 @@ export function mountChat(el, opts = {}) {
   return {
     destroy() { busy = false; },
     ask(q) { input.value = q; send(); },
+    loadSession(sid) { st.messages = []; st.sessionId = null; st.loadSessionId = sid;
+      return loadSessionById(sid); },
+    newSession() { st.messages = []; st.sessionId = null; st.loadSessionId = null;
+      paint(); },
+    getSession() { return { sessionId: st.sessionId }; },
   };
 }

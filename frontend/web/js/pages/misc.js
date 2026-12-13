@@ -146,27 +146,135 @@ export async function renderAssistant(view, ctx) {
   ctx.setCrumb([{ label: t("nav_assistant"), hash: "#/assistant" }]);
   view.innerHTML = `
     <div class="dash-hero"><h1>${esc(t("nav_assistant"))}</h1><span class="sub">${esc(t("chatIntro"))}</span></div>
-    <div class="grid cols-2" style="grid-template-columns:220px 1fr">
-      <div class="card" id="glRecent"><div class="card-h"><h3>${esc(t("history"))}</h3></div>
-        <div class="card-b" style="padding-top:8px" id="glRecentList">${'<div class="skeleton" style="height:28px;margin-bottom:6px"></div>'.repeat(4)}</div></div>
-      <div class="card"><div class="card-b" style="height:calc(100vh - 220px);display:flex;flex-direction:column">
+    <div class="grid cols-2" style="grid-template-columns:260px 1fr;min-height:calc(100vh - 170px)">
+      <div class="card" id="glSessions" style="display:flex;flex-direction:column;min-height:0">
+        <div class="card-h" style="border-bottom:1px solid var(--border)">
+          <button class="btn teal sm" id="glNew" style="width:100%"><i data-lucide="plus"></i> 新建对话</button>
+        </div>
+        <div style="padding:8px 10px;border-bottom:1px solid var(--border)">
+          <input id="glSessSearch" placeholder="搜索会话…" style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:.8rem">
+        </div>
+        <div id="glSessList" style="flex:1;overflow-y:auto;min-height:0;padding:4px 0"></div>
+      </div>
+      <div class="card"><div class="card-b" style="height:100%;display:flex;flex-direction:column;min-height:0">
         <div id="glChatMount" style="flex:1;display:flex;flex-direction:column;min-height:0"></div>
       </div></div>
     </div>`;
-  api.get("/api/chat/recent?limit=10").then((recent) => {
-    const box = document.getElementById("glRecentList");
-    box.innerHTML = recent.length ? recent.map((r) => `
-      <div class="sess" data-code="${esc(r.code)}" title="${esc(r.question)}">${esc(r.company)} · ${esc(r.question.slice(0, 24))}</div>`).join("")
-      : emptyState("clock", "noFeed");
-    box.querySelectorAll("[data-code]").forEach((el) =>
-      el.addEventListener("click", () => navigate(`#/company/${el.dataset.code}/chat`)));
-    icons();
-  }).catch(() => {});
-  mountChat(document.getElementById("glChatMount"), {
-    code: null,
-    getStore: () => renderAssistant._st ||= { sessionId: null, messages: [] },
-    setStore: (s) => { renderAssistant._st = s; },
+
+  // ---- 会话侧栏（V2.2：真会话列表，按时间分组） ----
+  const sessList = document.getElementById("glSessList");
+  let allSessions = [];
+  let activeSessionId = null;
+  let chatApi = null;
+
+  const timeGroup = (iso) => {
+    if (!iso) return "更早";
+    const d = new Date(iso);
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const day = new Date(d); day.setHours(0, 0, 0, 0);
+    const diff = (today - day) / 86400000;
+    if (diff <= 0) return "今天";
+    if (diff === 1) return "昨天";
+    if (diff <= 7) return "最近七天";
+    return "更早";
+  };
+
+  const paintSessions = (filter = "") => {
+    const q = filter.trim().toLowerCase();
+    let rows = allSessions;
+    if (q) rows = rows.filter((s) =>
+      (s.title || "").toLowerCase().includes(q) || (s.code || "").includes(q));
+    const groups = {};
+    for (const s of rows) {
+      const g = s.pinned ? "置顶" : timeGroup(s.last_active);
+      (groups[g] ||= []).push(s);
+    }
+    const order = ["置顶", "今天", "昨天", "最近七天", "更早"];
+    const html = order.filter((g) => groups[g]?.length).map((g) => `
+      <div class="rsec" style="padding:0 6px">
+        <h4 style="margin:8px 0 4px;color:var(--text-3);font-size:.72rem">${g}</h4>
+        ${groups[g].map((s) => `
+          <div class="sess ${s.id === activeSessionId ? "on" : ""}" data-sid="${s.id}"
+               style="display:flex;align-items:center;gap:6px;padding:7px 8px;border-radius:8px;cursor:pointer;position:relative"
+               title="${esc(s.title || "未命名会话")}">
+            <i data-lucide="${s.pinned ? "pin" : "message-square"}" style="width:13px;height:13px;color:var(--text-3);flex:none"></i>
+            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.8rem">${esc(s.title || "未命名会话")}</span>
+            <span class="mono" style="font-size:.64rem;color:var(--text-3);flex:none">${s.code || ""}</span>
+            <span data-menu="${s.id}" style="flex:none;padding:2px"><i data-lucide="more-horizontal" style="width:13px;height:13px"></i></span>
+          </div>`).join("")}
+      </div>`).join("");
+    sessList.innerHTML = html || `<div style="padding:16px">${emptyState("message-square", "empty")}</div>`;
+    icons(sessList);
+    sessList.querySelectorAll("[data-sid]").forEach((el) =>
+      el.addEventListener("click", async (e) => {
+        if (e.target.closest("[data-menu]")) return;
+        activeSessionId = +el.dataset.sid;
+        if (chatApi) await chatApi.loadSession(activeSessionId);
+        paintSessions(document.getElementById("glSessSearch").value);
+      }));
+    sessList.querySelectorAll("[data-menu]").forEach((btn) =>
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        sessionMenu(+btn.dataset.menu);
+      }));
+  };
+
+  const sessionMenu = (sid) => {
+    const s = allSessions.find((x) => x.id === sid);
+    if (!s) return;
+    modal(s.title || "会话", `
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <button class="btn ghost sm" id="smPin"><i data-lucide="pin"></i> ${s.pinned ? "取消置顶" : "置顶"}</button>
+        <button class="btn ghost sm" id="smRename"><i data-lucide="pencil"></i> 重命名</button>
+        <button class="btn ghost sm" id="smArchive"><i data-lucide="archive"></i> ${s.archived ? "取消归档" : "归档"}</button>
+        <button class="btn ghost sm" id="smDel" style="color:var(--bad)"><i data-lucide="trash-2"></i> 删除</button>
+      </div>`, (mask, close) => {
+      mask.querySelector("#smPin").onclick = async () => {
+        await api.patch(`/api/sessions/${sid}`, { pinned: s.pinned ? 0 : 1 });
+        close(); loadSessions();
+      };
+      mask.querySelector("#smRename").onclick = async () => {
+        const title = prompt("新标题", s.title || "");
+        if (title === null) return;
+        await api.patch(`/api/sessions/${sid}`, { title: title.slice(0, 60) });
+        close(); loadSessions();
+      };
+      mask.querySelector("#smArchive").onclick = async () => {
+        await api.patch(`/api/sessions/${sid}`, { archived: s.archived ? 0 : 1 });
+        close(); loadSessions();
+      };
+      mask.querySelector("#smDel").onclick = async () => {
+        if (!confirm("删除该会话及全部消息？")) return;
+        await api.del(`/api/sessions/${sid}`);
+        if (activeSessionId === sid && chatApi) { chatApi.newSession(); activeSessionId = null; }
+        close(); loadSessions();
+      };
+    });
+  };
+
+  const loadSessions = async () => {
+    try {
+      allSessions = await api.get("/api/sessions");
+      paintSessions(document.getElementById("glSessSearch").value);
+    } catch { allSessions = []; paintSessions(); }
+  };
+  document.getElementById("glSessSearch").addEventListener("input", (e) => paintSessions(e.target.value));
+  document.getElementById("glNew").addEventListener("click", () => {
+    activeSessionId = null;
+    if (chatApi) chatApi.newSession();
+    loadSessions();
   });
+  await loadSessions();
+
+  chatApi = mountChat(document.getElementById("glChatMount"), {
+    code: null,
+    getStore: () => renderAssistant._st ||= { sessionId: null, messages: [], loadSessionId: null },
+    setStore: (s) => { renderAssistant._st = s; },
+    onSessionLoaded: (session) => { activeSessionId = session?.id || null; loadSessions(); },
+  });
+  // 对话后刷新侧栏（新会话落库）
+  const origSend = chatApi.ask.bind(chatApi);
+  chatApi.ask = (q) => { origSend(q); setTimeout(loadSessions, 2500); };
   icons();
 }
 
@@ -241,6 +349,11 @@ export async function renderSettings(view, ctx) {
   const fs = [["s", "小"], ["m", "中"], ["l", "大"]];
   view.innerHTML = `
     <div class="dash-hero"><h1>${esc(t("setTitle"))}</h1></div>
+    <div class="card" style="margin-bottom:14px"><div class="card-h">
+      <h3><i data-lucide="key-round"></i> 模型与 API（BYOK）</h3>
+      <div class="spacer"><button class="btn teal sm" id="setLlmAdd"><i data-lucide="plus"></i> 添加配置</button></div></div>
+      <div id="setLlmList" class="card-b"><div class="skeleton" style="height:60px"></div></div>
+      <div id="setLlmAssign" class="card-b" style="border-top:1px solid var(--border);padding-top:12px"></div></div>
     <div class="card" style="margin-bottom:14px"><div class="card-h"><h3><i data-lucide="database"></i> 数据管理</h3></div>
       <div id="setData" class="card-b"><div class="skeleton" style="height:60px"></div></div></div>
     <div class="grid cols-3">
@@ -277,6 +390,122 @@ export async function renderSettings(view, ctx) {
   }).catch((err) => {
     document.getElementById("setData").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   });
+
+  // ---- BYOK 模型配置管理 ----
+  const PROVIDER_LABEL = {
+    deepseek: "DeepSeek", openai: "OpenAI 兼容", glm: "智谱 GLM",
+    qwen: "通义千问", siliconflow: "硅基流动", custom: "自定义",
+  };
+  const TASK_LABEL = { chat: "AI 对话", extract: "财务抽取", verify: "承诺核验", ocr: "OCR/视觉" };
+  const paintLlm = (data) => {
+    const list = document.getElementById("setLlmList");
+    const ps = data.profiles || [];
+    list.innerHTML = ps.length ? ps.map((p) => `
+      <div class="feed-item" style="padding:10px 4px;border-bottom:1px solid var(--border)">
+        <i data-lucide="key-round" style="color:var(--teal)"></i>
+        <div style="min-width:0;flex:1">
+          <div><b>${esc(p.name)}</b> <span class="tag">${esc(PROVIDER_LABEL[p.provider] || p.provider)}</span>
+            <span class="mono" style="font-size:.74rem;color:var(--text-3)">${esc(p.model)}</span></div>
+          <div style="font-size:.72rem;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+            ${esc(p.base_url)} · Key ${esc(p.api_key_masked || "—")}</div>
+        </div>
+        <button class="btn ghost sm" data-test="${p.id}">测试</button>
+        <button class="btn ghost sm" data-edit="${p.id}">编辑</button>
+        <button class="btn ghost sm" data-del="${p.id}" style="color:var(--bad)">删</button>
+      </div>`).join("") : `<div style="padding:14px;color:var(--text-3);font-size:.82rem">
+        暂无个人模型配置——当前使用${data.system?.configured ? "系统默认模型" : "未配置模型"}。
+        原文阅读、全文搜索、财务图表等非 AI 功能不受影响。</div>`;
+    // 任务分配
+    const asg = data.assignments || {};
+    const profiles = [{ id: 0, name: "系统默认" }, ...ps];
+    document.getElementById("setLlmAssign").innerHTML = `
+      <div style="font-size:.8rem;color:var(--text-3);margin-bottom:8px">各任务使用的模型：</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px">
+        ${Object.entries(TASK_LABEL).map(([task, label]) => `
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:.78rem;color:var(--text-2)">
+            ${label}
+            <select data-task="${task}" style="padding:6px 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)">
+              ${profiles.map((p) =>
+                `<option value="${p.id || ""}" ${String(asg[task] || "") === String(p.id || "") || (!asg[task] && !p.id) ? "selected" : ""}>${esc(p.name)}${p.model ? " · " + esc(p.model) : ""}</option>`).join("")}
+            </select>
+          </label>`).join("")}
+      </div>`;
+    icons();
+    list.querySelectorAll("[data-test]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        b.disabled = true; b.textContent = "测试中…";
+        try {
+          const r = await api.post(`/api/llm/profiles/${b.dataset.test}/test`);
+          toast(r.ok ? `✓ 连接正常（${r.model}）` : `✗ ${r.error}`, r.ok ? "ok" : "err");
+        } catch (err) { toast(err.message, "err"); }
+        b.disabled = false; b.textContent = "测试";
+      }));
+    list.querySelectorAll("[data-edit]").forEach((b) =>
+      b.addEventListener("click", () => profileForm(ps.find((p) => p.id === +b.dataset.edit))));
+    list.querySelectorAll("[data-del]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        if (!confirm("删除该模型配置？")) return;
+        try { await api.del(`/api/llm/profiles/${b.dataset.del}`); loadLlm(); toast("✓ 已删除"); }
+        catch (err) { toast(err.message, "err"); }
+      }));
+    document.querySelectorAll("#setLlmAssign [data-task]").forEach((sel) =>
+      sel.addEventListener("change", async () => {
+        try {
+          await api.post("/api/llm/assign", { task: sel.dataset.task, profile_id: sel.value || null });
+          toast("✓ 已更新任务模型");
+        } catch (err) { toast(err.message, "err"); }
+      }));
+  };
+  const loadLlm = () => api.get("/api/llm/profiles").then(paintLlm)
+    .catch((err) => {
+      document.getElementById("setLlmList").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    });
+  const profileForm = (p = null) => {
+    modal(p ? "编辑模型配置" : "添加模型配置", `
+      <div style="display:flex;flex-direction:column;gap:10px;font-size:.84rem">
+        <label>配置名称<input id="pfName" value="${esc(p?.name || "")}" placeholder="我的 DeepSeek" style="width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)"></label>
+        <label>服务商<select id="pfProvider" style="width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)">
+          ${Object.entries(PROVIDER_LABEL).map(([k, v]) => `<option value="${k}" ${p?.provider === k ? "selected" : ""}>${v}</option>`).join("")}
+        </select></label>
+        <label>Base URL<input id="pfBase" value="${esc(p?.base_url || "")}" placeholder="https://api.deepseek.com/v1" style="width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)"></label>
+        <label>API Key<input id="pfKey" type="password" placeholder="${p ? "留空保持不变" : "sk-…"}" style="width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)"></label>
+        <label>模型名称<input id="pfModel" value="${esc(p?.model || "")}" placeholder="deepseek-chat" style="width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text)"></label>
+        <div style="font-size:.74rem;color:var(--text-3)">Key 仅在服务端加密存储，不会出现在日志、URL 或导出文件中。</div>
+        <div id="pfErr" style="color:var(--bad);font-size:.8rem"></div>
+        <button class="btn teal" id="pfSave" style="align-self:flex-start">保存配置</button>
+      </div>`, (mask, close) => {
+      mask.querySelector("#pfProvider").addEventListener("change", (e) => {
+        const defaults = {
+          deepseek: "https://api.deepseek.com/v1", openai: "", glm: "https://open.bigmodel.cn/api/paas/v4",
+          qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1", siliconflow: "https://api.siliconflow.cn/v1", custom: "",
+        };
+        mask.querySelector("#pfBase").value = defaults[e.target.value] || "";
+        mask.querySelector("#pfBase").placeholder = defaults[e.target.value] || "https://…";
+      });
+      mask.querySelector("#pfSave").addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const btn = e.target;
+        btn.disabled = true;
+        const body = {
+          id: p?.id, name: mask.querySelector("#pfName").value,
+          provider: mask.querySelector("#pfProvider").value,
+          base_url: mask.querySelector("#pfBase").value.trim(),
+          api_key: mask.querySelector("#pfKey").value.trim(),
+          model: mask.querySelector("#pfModel").value.trim(),
+        };
+        try {
+          await api.post("/api/llm/profiles", body);
+          toast("✓ 已保存"); close(); loadLlm();
+        } catch (err) {
+          mask.querySelector("#pfErr").textContent = err.message;
+          btn.disabled = false;
+        }
+      });
+    });
+  };
+  document.getElementById("setLlmAdd").addEventListener("click", () => profileForm(null));
+  loadLlm();
+
   view.querySelectorAll("[data-lang]").forEach((b) => b.addEventListener("click", () => {
     setLang(b.dataset.lang);
     toast("✓ " + b.textContent);

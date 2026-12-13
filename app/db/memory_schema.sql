@@ -27,7 +27,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     code        TEXT,
     started_at  TEXT,
     last_active TEXT,
-    compressed  INTEGER DEFAULT 0            -- 1 = 已蒸馏进档案层
+    compressed  INTEGER DEFAULT 0,           -- 1 = 已蒸馏进档案层
+    username    TEXT,                        -- V2.2: 会话归属用户（隔离）
+    title       TEXT,                        -- V2.2: 会话标题
+    pinned      INTEGER DEFAULT 0,
+    archived    INTEGER DEFAULT 0,
+    doc_id      TEXT                         -- V2.2: 文档范围会话（Reader）
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -36,7 +41,10 @@ CREATE TABLE IF NOT EXISTS messages (
     role       TEXT NOT NULL,                -- user / assistant
     content    TEXT NOT NULL,
     tokens     INTEGER DEFAULT 0,
-    created_at TEXT
+    created_at TEXT,
+    citations  TEXT,                         -- V2.2: 结构化引用 JSON
+    meta       TEXT,
+    model      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS lessons (

@@ -14,7 +14,6 @@ import re
 
 from app.core import memory
 from app.db.connection import get_materials_conn, get_memory_conn
-from app.llm import chat, get_provider_config
 
 SYSTEM_PROMPT = (
     "你是 deepread 平台的投研助手。回答只允许依据用户消息中给定的结构化数据"
@@ -65,17 +64,28 @@ def _select_extractions(question: str, rows: list[dict],
     return [r for i, r in enumerate(rows) if i in top_idx]
 
 
-def _gather_context(code: str, question: str = "") -> tuple[dict, dict]:
-    """从材料库与记忆库收集该公司的全部可用数据。返回 (context, sources)。"""
+def _gather_context(code: str, question: str = "",
+                    doc_id: str | None = None) -> tuple[dict, dict]:
+    """从材料库与记忆库收集该公司的全部可用数据。doc_id 限定单文档范围。返回 (context, sources)。"""
     conn = get_materials_conn()
+    doc_filter = ""
+    doc_params: tuple = (code,)
+    if doc_id:
+        doc_filter = " AND m.doc_id = ?"
+        doc_params = (code, doc_id)
     try:
         comp = conn.execute("SELECT * FROM companies WHERE code = ?", (code,)).fetchone()
         # promises 上下文不暴露 promise id（模型会误把它当材料编号引用）；
-        # 引用归属走 material_id
+        # 引用归属走 material_id。文档范围时只取该文档产生的承诺。
+        promise_filter = ""
+        promise_params: tuple = (code,)
+        if doc_id:
+            promise_filter = " AND material_id IN (SELECT id FROM materials WHERE doc_id = ?)"
+            promise_params = (code, doc_id)
         promises = [dict(r) for r in conn.execute(
             "SELECT material_id, content_zh, category, pub_date, due_date, status,"
-            " page, citation, verdict_note FROM promises WHERE code = ? ORDER BY pub_date",
-            (code,))]
+            " page, citation, verdict_note FROM promises WHERE code = ?"
+            f"{promise_filter} ORDER BY pub_date", promise_params)]
         tone = [dict(r) for r in conn.execute(
             "SELECT * FROM tone_points WHERE code = ? ORDER BY date", (code,))]
         evasion = [dict(r) for r in conn.execute(
@@ -88,19 +98,25 @@ def _gather_context(code: str, question: str = "") -> tuple[dict, dict]:
         mats = {r["id"]: dict(r) for r in conn.execute(
             "SELECT m.id, d.id AS doc_id, d.title, d.source, d.pub_date, d.broker,"
             " d.platform FROM materials m"
-            " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?", (code,))}
+            " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?" + doc_filter,
+            doc_params)}
         extractions = [dict(r) for r in conn.execute(
             "SELECT e.material_id, e.field, e.value, e.page FROM extraction_records e"
             " JOIN materials m ON m.id = e.material_id"
-            " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?"
-            " ORDER BY e.material_id, e.rowid", (code,))]
+            " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?" + doc_filter +
+            " ORDER BY e.material_id, e.rowid", doc_params)]
         facts = [dict(r) for r in conn.execute(
             "SELECT f.metric, f.value_raw, f.unit, f.period, f.page, f.status,"
             " f.source_material, f.caliber_zh FROM financial_facts f"
             " WHERE f.code = ? ORDER BY f.metric, f.period", (code,))]
+        if doc_id:
+            # 文档范围：财务事实限定来源材料
+            facts = [f for f in facts
+                     if (f.get("source_material") or "") in mats]
         docs = [dict(r) for r in conn.execute(
             "SELECT m.id, d.title, d.source, d.pub_date, d.pages FROM materials m"
-            " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?", (code,))]
+            " JOIN documents d ON d.id = m.doc_id WHERE d.code = ?" + doc_filter,
+            doc_params)]
         counts = {k: conn.execute(
             f"SELECT COUNT(*) AS n FROM {t} WHERE code = ?", (code,)).fetchone()["n"]
             for k, t in [("promises", "promises"), ("tone_points", "tone_points"),
@@ -129,13 +145,18 @@ def _gather_context(code: str, question: str = "") -> tuple[dict, dict]:
     from app.pipeline import extract as extract_pipeline
     try:
         evidence = extract_pipeline.search_pages(question, code, limit=6)
+        rows = [e for e in evidence if e.get("material_id")]
+        if doc_id:
+            rows = [e for e in rows if e.get("doc_id") == doc_id]
         context["evidence_pages"] = [
             {"material_id": e["material_id"], "doc_id": e["doc_id"],
              "title": e["title"], "pub_date": e["pub_date"],
              "page": e["page"], "snippet": e["snippet"]}
-            for e in evidence if e.get("material_id")]
+            for e in rows]
     except Exception:
         context["evidence_pages"] = []
+    if doc_id:
+        context["scope"] = f"仅限文档 {doc_id}（用户正在阅读这份报告，回答必须只基于该文档）"
     return context, mats
 
 
@@ -267,25 +288,18 @@ def _rule_answer(question: str, context: dict, mats: dict) -> tuple[str, list[di
     return "\n".join(lines), _material_titles(set(mats.keys()), mats)
 
 
-def _llm_answer(question: str, context: dict, session_messages: list[dict]) -> tuple[str, int]:
-    msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for m in session_messages[-_MAX_HISTORY:]:
-        msgs.append({"role": m["role"], "content": m["content"]})
-    msgs.append({
-        "role": "user",
-        "content": question + "\n\n[结构化数据]\n" + json.dumps(context, ensure_ascii=False),
-    })
-    out = chat(msgs)
-    return out["content"], out["tokens"]
-
-
-def _save_message(session_id: int, role: str, content: str, tokens: int = 0) -> None:
+def _save_message(session_id: int, role: str, content: str, tokens: int = 0,
+                  citations: list[dict] | None = None,
+                  meta: dict | None = None, model: str | None = None) -> None:
     mem = get_memory_conn()
     try:
         mem.execute(
-            "INSERT INTO messages (session_id, role, content, tokens, created_at)"
-            " VALUES (?,?,?,?,?)",
-            (session_id, role, content, tokens, datetime.datetime.now().isoformat()))
+            "INSERT INTO messages (session_id, role, content, tokens, created_at,"
+            " citations, meta, model) VALUES (?,?,?,?,?,?,?,?)",
+            (session_id, role, content, tokens,
+             datetime.datetime.now().isoformat(),
+             json.dumps(citations or [], ensure_ascii=False),
+             json.dumps(meta or {}, ensure_ascii=False), model))
         mem.execute("UPDATE sessions SET last_active = ? WHERE id = ?",
                     (datetime.datetime.now().isoformat(), session_id))
         mem.commit()
@@ -293,19 +307,43 @@ def _save_message(session_id: int, role: str, content: str, tokens: int = 0) -> 
         mem.close()
 
 
-def _get_or_create_session(code: str, session_id: int | None) -> int:
+def _get_or_create_session(code: str, session_id: int | None,
+                           username: str | None = None,
+                           doc_id: str | None = None,
+                           title: str | None = None) -> int:
     mem = get_memory_conn()
     try:
         if session_id is not None:
-            row = mem.execute("SELECT id FROM sessions WHERE id = ? AND code = ?",
-                              (session_id, code)).fetchone()
+            row = mem.execute(
+                "SELECT id FROM sessions WHERE id = ? AND code = ?"
+                " AND (username = ? OR username IS NULL)",
+                (session_id, code, username or "")).fetchone()
             if row:
                 return row["id"]
         cur = mem.execute(
-            "INSERT INTO sessions (code, started_at, last_active) VALUES (?,?,?)",
-            (code, datetime.datetime.now().isoformat(), datetime.datetime.now().isoformat()))
+            "INSERT INTO sessions (code, started_at, last_active, username,"
+            " title, doc_id) VALUES (?,?,?,?,?,?)",
+            (code, datetime.datetime.now().isoformat(),
+             datetime.datetime.now().isoformat(), username or "",
+             title or "", doc_id))
         mem.commit()
         return int(cur.lastrowid)
+    finally:
+        mem.close()
+
+
+def _rebind_session(session_id: int, username: str, code: str) -> int | None:
+    """全局助手：会话跨公司连续——校验归属后把 code 更新为本轮公司。"""
+    mem = get_memory_conn()
+    try:
+        row = mem.execute("SELECT id FROM sessions WHERE id = ? AND username = ?",
+                          (session_id, username)).fetchone()
+        if not row:
+            return None
+        mem.execute("UPDATE sessions SET code = ?, last_active = ? WHERE id = ?",
+                    (code, datetime.datetime.now().isoformat(), session_id))
+        mem.commit()
+        return session_id
     finally:
         mem.close()
 
@@ -321,23 +359,61 @@ def _session_messages(session_id: int) -> list[dict]:
         mem.close()
 
 
-def chat_answer(code: str, question: str, session_id: int | None = None) -> dict:
-    session_id = _get_or_create_session(code, session_id)
+def chat_answer(code: str, question: str, session_id: int | None = None,
+                username: str | None = None, doc_id: str | None = None,
+                force_session: bool = False) -> dict:
+    """公司级问答（V2.2：用户会话 + 可选单文档范围 + 结构化引用持久化）。
+
+    force_session=True（全局助手）：忽略 code 变化复用用户的会话，
+    把会话 code 更新到本轮匹配到的公司。
+    """
+    import sqlite3
+
+    from app.db.connection import MEMORY_DB
+    from app.llm import chat as llm_chat, resolve_config
+
+    if force_session and session_id is not None and username:
+        session_id = _rebind_session(session_id, username, code)
+    session_id = _get_or_create_session(code, session_id, username, doc_id)
     history = _session_messages(session_id)
     _save_message(session_id, "user", question)
+    # 首条提问自动生成标题（截断，不编造）
+    mem = sqlite3.connect(MEMORY_DB)
+    try:
+        row = mem.execute("SELECT title FROM sessions WHERE id = ?",
+                          (session_id,)).fetchone()
+        if row and not row[0]:
+            mem.execute("UPDATE sessions SET title = ? WHERE id = ?",
+                        (question[:24], session_id))
+            mem.commit()
+    finally:
+        mem.close()
 
-    context, mats = _gather_context(code, question)
-    meta = {"mode": "rule", "tokens": 0}
-    if get_provider_config()["configured"]:
+    context, mats = _gather_context(code, question, doc_id=doc_id)
+    meta: dict = {"mode": "rule", "tokens": 0}
+    answer = None
+    model_used = None
+    cfg = resolve_config(username, "chat")
+    if cfg["configured"]:
         try:
-            answer, tokens = _llm_answer(question, context, history)
-            meta = {"mode": "llm", "tokens": tokens}
-        except Exception as exc:  # 网络失败降级，不中断对话
-            answer, _ = _rule_answer(question, context, mats)
-            meta = {"mode": "rule", "note": f"llm 调用失败，已降级: {exc}"}
+            out = llm_chat(
+                [{"role": "system", "content": SYSTEM_PROMPT}] +
+                [{"role": m["role"], "content": m["content"]}
+                 for m in history[-_MAX_HISTORY:]] +
+                [{"role": "user",
+                  "content": question + "\n\n[结构化数据]\n"
+                  + json.dumps(context, ensure_ascii=False)}],
+                username=username, task="chat")
+            answer, tokens = out["content"], out["tokens"]
+            model_used = out.get("model")
+            meta = {"mode": "llm", "tokens": tokens,
+                    "source": out.get("source"), "model": model_used}
+        except Exception as exc:  # 失败降级，不中断对话
+            meta["note"] = f"llm 调用失败，已降级: {str(exc)[:120]}"
     else:
+        meta["note"] = "未配置模型 API，当前为规则模式"
+    if answer is None:
         answer, _ = _rule_answer(question, context, mats)
-        meta["note"] = "未配置 LLM_API_KEY，当前为规则模式"
 
     refs = _parse_refs(answer)
     citations = _citations(refs, mats)
@@ -352,7 +428,8 @@ def chat_answer(code: str, question: str, session_id: int | None = None) -> dict
             and "不足以" not in answer and "数据里没有" not in answer \
             and meta["mode"] == "llm":
         answer += "\n\n（提示：库内暂无与该问题相关的页级证据，以上回答仅基于结构化汇总。）"
-    _save_message(session_id, "assistant", answer, meta["tokens"])
+    _save_message(session_id, "assistant", answer, meta.get("tokens", 0),
+                  citations=citations, meta=meta, model=model_used)
 
     return {"session_id": session_id, "answer": answer,
             "citations": citations, "meta": meta}
@@ -371,5 +448,90 @@ def get_history(code: str) -> dict:
             (row["id"], _MAX_HISTORY)).fetchall()]
         msgs.reverse()
         return {"session_id": row["id"], "messages": msgs}
+    finally:
+        mem.close()
+
+
+# ---- V2.2 会话管理 API 底座 --------------------------------------------------
+
+def list_sessions(username: str, code: str | None = None,
+                  include_archived: bool = False) -> list[dict]:
+    """当前用户的会话列表（置顶优先，最近活跃在后）。code 过滤公司范围。"""
+    mem = get_memory_conn()
+    try:
+        sql = ("SELECT s.id, s.code, s.title, s.started_at, s.last_active,"
+               " s.pinned, s.archived, s.doc_id,"
+               " (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS msg_count"
+               " FROM sessions s WHERE s.username = ?")
+        params: list = [username]
+        if code:
+            sql += " AND s.code = ?"
+            params.append(code)
+        if not include_archived:
+            sql += " AND COALESCE(s.archived, 0) = 0"
+        sql += " ORDER BY COALESCE(s.pinned, 0) DESC, s.last_active DESC LIMIT 100"
+        return [dict(r) for r in mem.execute(sql, params).fetchall()]
+    finally:
+        mem.close()
+
+
+def session_messages(username: str, session_id: int) -> dict | None:
+    """取单个会话的完整消息（含结构化 citations），归属校验。"""
+    mem = get_memory_conn()
+    try:
+        row = mem.execute(
+            "SELECT * FROM sessions WHERE id = ? AND username = ?",
+            (session_id, username)).fetchone()
+        if not row:
+            return None
+        msgs = [dict(r) for r in mem.execute(
+            "SELECT id, role, content, citations, meta, model, tokens, created_at"
+            " FROM messages WHERE session_id = ? ORDER BY id", (session_id,)).fetchall()]
+        for m in msgs:
+            for key in ("citations", "meta"):
+                try:
+                    m[key] = json.loads(m[key]) if m[key] else ([] if key == "citations" else {})
+                except Exception:
+                    m[key] = [] if key == "citations" else {}
+        s = dict(row)
+        return {"session": s, "messages": msgs}
+    finally:
+        mem.close()
+
+
+def update_session(username: str, session_id: int,
+                   data: dict) -> bool:
+    """改标题/置顶/归档。"""
+    mem = get_memory_conn()
+    try:
+        row = mem.execute("SELECT 1 FROM sessions WHERE id = ? AND username = ?",
+                          (session_id, username)).fetchone()
+        if not row:
+            return False
+        sets, vals = [], []
+        for key in ("title", "pinned", "archived"):
+            if key in data:
+                sets.append(f"{key} = ?")
+                vals.append(data[key])
+        if sets:
+            vals.append(session_id)
+            mem.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE id = ?", vals)
+            mem.commit()
+        return True
+    finally:
+        mem.close()
+
+
+def delete_session(username: str, session_id: int) -> bool:
+    mem = get_memory_conn()
+    try:
+        row = mem.execute("SELECT 1 FROM sessions WHERE id = ? AND username = ?",
+                          (session_id, username)).fetchone()
+        if not row:
+            return False
+        mem.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+        mem.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        mem.commit()
+        return True
     finally:
         mem.close()

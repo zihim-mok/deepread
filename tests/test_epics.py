@@ -259,9 +259,15 @@ def test_d1_citations_and_whitelist():
 def test_d2_rule_answer_with_citations(client, monkeypatch):
     """规则模式回答带材料编号 → citations 可解析；强制关闭 LLM（测试不调付费服务）。"""
     from app.core import agent
+    import app.llm as llm
 
+    # V2.2 BYOK 后解析链在 llm.resolve_config；mock 为未配置
     monkeypatch.setattr(
-        agent, "get_provider_config", lambda: {"configured": False})
+        llm, "resolve_config",
+        lambda username=None, task="chat": {"source": "system",
+                                            "provider": "deepseek",
+                                            "base_url": "", "model": "",
+                                            "api_key": "", "configured": False})
 
     _setup_company()
     conn = get_materials_conn()

@@ -67,10 +67,11 @@ def _migrate_fts_tokenizer() -> None:
 
 _migrate_fts_tokenizer()
 
-# V2.1/V2.2 列迁移（幂等）：来源信息贯穿 + 文档状态机列
-from app.db.migrate import migrate_sources
+# V2.1/V2.2 列迁移（幂等）：来源信息贯穿 + 文档状态机列 + 会话体系列
+from app.db.migrate import migrate_memory, migrate_sources
 
 _migrated_cols = migrate_sources()
+_migrated_mem = migrate_memory()
 
 # 存量修复：旧绝对路径 → 相对路径，doc_status 按真实文件/索引/分析状态推导
 import threading as _th
@@ -153,10 +154,12 @@ def api_auth_check(request: Request):
 class ChatBody(BaseModel):
     question: str
     session_id: int | None = None
+    doc_id: str | None = None      # V2.2: Reader 单文档范围提问
 
 
 class GlobalChatBody(BaseModel):
     question: str
+    session_id: int | None = None  # V2.2: 全局助手连续会话
 
 
 class ResearchBody(BaseModel):
@@ -760,18 +763,150 @@ def audit_all(code: str):
 
 
 @app.post("/api/company/{code}/chat")
-def company_chat(code: str, body: ChatBody):
+def company_chat(code: str, body: ChatBody, request: Request):
     _check_company(code)
     question = body.question.strip()
     if not question:
         raise HTTPException(422, "question is empty")
-    return agent.chat_answer(code, question, body.session_id)
+    return agent.chat_answer(code, question, body.session_id,
+                             username=getattr(request.state, "username", None),
+                             doc_id=body.doc_id)
 
 
 @app.get("/api/company/{code}/chat/history")
 def company_chat_history(code: str):
     _check_company(code)
     return agent.get_history(code)
+
+
+# ---- V2.2 会话管理 ----------------------------------------------------------
+
+def _require_user(request: Request) -> str:
+    username = getattr(request.state, "username", None)
+    if not username:
+        raise HTTPException(401, "authentication required")
+    return username
+
+
+@app.get("/api/sessions")
+def api_sessions(request: Request, code: str | None = None,
+                 include_archived: bool = False):
+    """当前用户会话列表（置顶/归档/标题/范围/更新时间）。"""
+    return agent.list_sessions(_require_user(request), code, include_archived)
+
+
+@app.post("/api/sessions")
+def api_session_create(body: dict, request: Request):
+    username = _require_user(request)
+    code = body.get("code") or ""
+    doc_id = body.get("doc_id")
+    title = (body.get("title") or "").strip() or None
+    if code:
+        _check_company(code)
+    sid = agent._get_or_create_session(code, None, username, doc_id, title)
+    return {"session_id": sid}
+
+
+@app.get("/api/sessions/{session_id}")
+def api_session_detail(session_id: int, request: Request):
+    data = agent.session_messages(_require_user(request), session_id)
+    if data is None:
+        raise HTTPException(404, "session not found")
+    return data
+
+
+@app.patch("/api/sessions/{session_id}")
+def api_session_update(session_id: int, body: dict, request: Request):
+    if not agent.update_session(_require_user(request), session_id, body):
+        raise HTTPException(404, "session not found")
+    return {"ok": True}
+
+
+@app.delete("/api/sessions/{session_id}")
+def api_session_delete(session_id: int, request: Request):
+    if not agent.delete_session(_require_user(request), session_id):
+        raise HTTPException(404, "session not found")
+    return {"ok": True}
+
+
+# ---- V2.2 BYOK 模型配置 ------------------------------------------------------
+
+@app.get("/api/llm/profiles")
+def llm_profiles(request: Request):
+    from app import llm as llm_mod
+    username = _require_user(request)
+    syscfg = llm_mod.get_provider_config()
+    return {"profiles": llm_mod.list_profiles(username),
+            "assignments": llm_mod.get_assignments(username),
+            "system": {"configured": syscfg["configured"],
+                       "provider": syscfg["provider"], "model": syscfg["model"]}}
+
+
+@app.post("/api/llm/profiles")
+def llm_profile_save(body: dict, request: Request):
+    from app import llm as llm_mod
+    username = _require_user(request)
+    pid = body.get("id")
+    result = llm_mod.upsert_profile(username, body, int(pid) if pid else None)
+    if not result.get("ok"):
+        raise HTTPException(422, result.get("error", "保存失败"))
+    return result
+
+
+@app.delete("/api/llm/profiles/{profile_id}")
+def llm_profile_delete(profile_id: int, request: Request):
+    from app import llm as llm_mod
+    if not llm_mod.delete_profile(_require_user(request), profile_id):
+        raise HTTPException(404, "profile not found")
+    return {"ok": True}
+
+
+@app.post("/api/llm/profiles/{profile_id}/test")
+def llm_profile_test(profile_id: int, request: Request):
+    from app import llm as llm_mod
+    username = _require_user(request)
+    profiles = {p["id"]: p for p in llm_mod.list_profiles(username)}
+    row = profiles.get(profile_id)
+    if not row:
+        raise HTTPException(404, "profile not found")
+    # 从加密存储解出该 profile 的 key 做真实连通性测试（不回显明文）
+    conn = llm_mod._db()
+    try:
+        r = conn.execute("SELECT api_key_enc FROM llm_profiles WHERE id = ?",
+                         (profile_id,)).fetchone()
+    finally:
+        conn.close()
+    key = llm_mod.decrypt_secret(r["api_key_enc"]) if r else ""
+    cfg = {"base_url": row["base_url"], "model": row["model"], "api_key": key}
+    return llm_mod.test_connection(cfg)
+
+
+@app.post("/api/llm/assign")
+def llm_assign(body: dict, request: Request):
+    from app import llm as llm_mod
+    username = _require_user(request)
+    task = body.get("task") or "chat"
+    pid = body.get("profile_id")
+    result = llm_mod.set_assignment(username, task,
+                                    int(pid) if pid not in (None, "") else None)
+    if not result.get("ok"):
+        raise HTTPException(422, result.get("error", "设置失败"))
+    return result
+
+
+@app.get("/api/llm/current")
+def llm_current(request: Request, task: str = "chat"):
+    """当前生效模型（对话输入框旁的模型选择器用；不回显 key）。"""
+    from app import llm as llm_mod
+    username = _require_user(request)
+    cfg = llm_mod.resolve_config(username, task)
+    profiles = llm_mod.list_profiles(username)
+    return {"source": cfg["source"], "model": cfg.get("model"),
+            "provider": cfg.get("provider"), "configured": cfg["configured"],
+            "profile_id": cfg.get("profile_id"),
+            "profiles": [{"id": p["id"], "name": p["name"], "model": p["model"],
+                          "provider": p["provider"]} for p in profiles],
+            "assignments": llm_mod.get_assignments(username)}
 
 
 def _match_companies(q: str, comps: list[dict]) -> list[dict]:
@@ -796,12 +931,14 @@ def _match_companies(q: str, comps: list[dict]) -> list[dict]:
 
 
 @app.post("/api/chat/global")
-def global_chat(body: GlobalChatBody):
+def global_chat(body: GlobalChatBody, request: Request):
     """主页全局对话入口：问题里带了已覆盖公司 → 直接交给该公司 Agent 回答；
-    看起来像股票名/代码 → 返回 research 指令让前端走研究流程；否则如实说找不到。"""
+    看起来像股票名/代码 → 返回 research 指令让前端走研究流程；否则如实说找不到。
+    V2.2：接收 session_id 实现真正的连续对话（跨公司复用用户会话）。"""
     q = body.question.strip()
     if not q:
         raise HTTPException(422, "question is empty")
+    username = getattr(request.state, "username", None)
     conn = get_materials_conn()
     try:
         comps = [dict(r) for r in conn.execute(
@@ -813,7 +950,8 @@ def global_chat(body: GlobalChatBody):
     if matched:
         # 同名歧义时取最近处理的一家，前端可展示候选
         target = matched[0]
-        result = agent.chat_answer(target["code"], q)
+        result = agent.chat_answer(target["code"], q, body.session_id,
+                                   username=username, force_session=True)
         result["type"] = "chat"
         result["company"] = {"code": target["code"], "name": target["name_zh"]}
         result["ambiguous"] = [c["code"] for c in matched[1:]]

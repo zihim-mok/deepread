@@ -846,7 +846,8 @@ def _clean_str(v, limit: int) -> str | None:
 
 
 def process_material(material_id: str, info_code: str, title: str,
-                     source: str = "broker_report") -> dict:
+                     source: str = "broker_report",
+                     username: str | None = None) -> dict:
     """下载（若未缓存）→ 抽文本 → LLM 抽取 → 落库。返回处理摘要。
 
     Epic A/B/C 增量：全文逐页落库（document_pages+FTS）、运行台账
@@ -854,6 +855,7 @@ def process_material(material_id: str, info_code: str, title: str,
 
     V2.2 阶段1：下载与 LLM 解耦——PDF 下载成功即由 docstore 登记
     （pdf_ready，带大小/页数/哈希），AI 分析失败不再影响原文可读。
+    V2.2 阶段3：username 传入时 LLM 走该用户的 extract 模型配置（BYOK）。
     """
     from app.pipeline import cninfo, docstore, eastmoney
 
@@ -901,7 +903,7 @@ def process_material(material_id: str, info_code: str, title: str,
     out = chat([{
         "role": "user",
         "content": prompt.format(title=title, text=text),
-    }], temperature=0.1)
+    }], temperature=0.1, username=username, task="extract")
     data = _parse_json_loose(out["content"])
     if data is None:
         _mark(material_id, "failed", out["tokens"])

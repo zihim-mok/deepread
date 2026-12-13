@@ -46,3 +46,38 @@ def migrate_sources() -> list[str]:
     finally:
         conn.close()
     return added
+
+
+# memory.db 列迁移（V2.2 阶段3）：用户归属会话 + 结构化引用记录
+_MEMORY_COLUMNS = [
+    ("sessions", "username", "TEXT"),     # 会话归属用户（隔离）
+    ("sessions", "title", "TEXT"),        # 会话标题（自动生成/可改）
+    ("sessions", "pinned", "INTEGER DEFAULT 0"),
+    ("sessions", "archived", "INTEGER DEFAULT 0"),
+    ("sessions", "doc_id", "TEXT"),       # 文档范围会话（Reader 内提问）
+    ("messages", "citations", "TEXT"),    # 结构化引用 JSON（刷新后不再猜）
+    ("messages", "meta", "TEXT"),         # 模式/token/模型等 JSON
+    ("messages", "model", "TEXT"),
+]
+
+
+def migrate_memory() -> list[str]:
+    """memory 库幂等列迁移。返回本次新增的列名。"""
+    import sqlite3
+
+    from app.db.connection import MEMORY_DB
+
+    added: list[str] = []
+    conn = sqlite3.connect(MEMORY_DB)
+    conn.row_factory = sqlite3.Row
+    try:
+        for table, col, typ in _MEMORY_COLUMNS:
+            cols = {r["name"] for r in conn.execute(
+                f"PRAGMA table_info({table})").fetchall()}
+            if cols and col not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+                added.append(f"{table}.{col}")
+        conn.commit()
+    finally:
+        conn.close()
+    return added

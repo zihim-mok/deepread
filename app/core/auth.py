@@ -218,7 +218,22 @@ def consume_llm_quota() -> tuple[bool, str]:
 
 
 QUOTA_PATHS = ("/api/research", "/api/chat", "/process", "/verify_promises",
-               "/audit_all", "process_all")
+               "/audit_all", "process_all", "/api/collect", "/batch_download")
+
+# 昂贵路径 → llm 任务类型（BYOK 用户用自己的 key 不耗系统额度）
+_QUOTA_TASK = {
+    "/api/chat": "chat", "/process": "extract", "/verify_promises": "verify",
+    "/api/research": "extract", "/api/collect": "extract",
+    "/audit_all": "extract", "process_all": "extract",
+    "/batch_download": "extract",
+}
+
+
+def _quota_task_for(path: str) -> str | None:
+    for p, task in _QUOTA_TASK.items():
+        if p in path:
+            return task
+    return None
 
 # 认证豁免（页面门禁由路由层负责；这里只管 /api/*）
 PUBLIC_API_PATHS = ("/api/auth/login", "/api/auth/check")
@@ -258,12 +273,20 @@ async def auth_middleware(request: Request, call_next):
     if not username:
         from fastapi.responses import JSONResponse
         return JSONResponse({"detail": "authentication required"}, status_code=401)
-    # 认证通过后才做昂贵调用限额
-    if request.method == "POST" and any(p in path for p in QUOTA_PATHS):
-        allowed, msg = consume_llm_quota()
-        if not allowed:
-            from fastapi.responses import JSONResponse
-            return JSONResponse({"detail": msg}, status_code=429)
+    # 认证通过后才做昂贵调用限额；用户自带模型时不消耗系统额度
+    if request.method == "POST":
+        task = _quota_task_for(path)
+        if task:
+            try:
+                from app.llm import user_has_own_key
+                own = user_has_own_key(username, task)
+            except Exception:
+                own = False
+            if not own:
+                allowed, msg = consume_llm_quota()
+                if not allowed:
+                    from fastapi.responses import JSONResponse
+                    return JSONResponse({"detail": msg}, status_code=429)
     request.state.username = username
     return await call_next(request)
 

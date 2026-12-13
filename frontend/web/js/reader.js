@@ -14,7 +14,7 @@ let rendered = new Set();
 let pageOffsets = [];        // 每页 wrap 的 offsetTop
 let totalPages = 0;
 let docMeta = null;
-let chatState = { messages: [], busy: false };
+let chatState = { messages: [], busy: false, sessionId: null };
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdf.worker.min.js";
 
@@ -338,6 +338,8 @@ function bindToolbar(pagesData) {
 
 // ---------- 文档问答 ----------
 function bindReaderChat() {
+  // V2.2 修复：传 doc_id 限定当前文档范围 + session_id 连续会话。
+  // 问"这份报告的核心结论"时 AI 只基于本文档回答，不再混入其他报告。
   const log = document.getElementById("rdChatLog");
   const input = document.getElementById("rdChatInput");
   const send = async () => {
@@ -349,7 +351,12 @@ function bindReaderChat() {
     paintChat();
     input.value = "";
     try {
-      const data = await api.post(`/api/company/${docMeta.code}/chat`, { question: q });
+      const data = await api.post(`/api/company/${docMeta.code}/chat`, {
+        question: q,
+        session_id: chatState.sessionId || null,
+        doc_id: docId,
+      });
+      if (data.session_id) chatState.sessionId = data.session_id;
       chatState.messages.pop();
       chatState.messages.push({ role: "assistant", content: data.answer || "", citations: data.citations || [] });
     } catch (err) {
