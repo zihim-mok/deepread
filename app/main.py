@@ -172,11 +172,15 @@ class ChatBody(BaseModel):
     question: str
     session_id: int | None = None
     doc_id: str | None = None      # V2.2: Reader 单文档范围提问
+    mode: str | None = None        # V2.2+: library(默认)/open 开放对话
+    web: bool = False              # V2.2+: 开放模式下联网检索（GLM/千问）
 
 
 class GlobalChatBody(BaseModel):
     question: str
     session_id: int | None = None  # V2.2: 全局助手连续会话
+    mode: str | None = None        # V2.2+: library(默认)/open 开放对话
+    web: bool = False              # V2.2+: 开放模式下联网检索
 
 
 class ResearchBody(BaseModel):
@@ -787,7 +791,8 @@ def company_chat(code: str, body: ChatBody, request: Request):
         raise HTTPException(422, "question is empty")
     return agent.chat_answer(code, question, body.session_id,
                              username=getattr(request.state, "username", None),
-                             doc_id=body.doc_id)
+                             doc_id=body.doc_id,
+                             mode=body.mode or "library", web=body.web)
 
 
 @app.get("/api/company/{code}/chat/history")
@@ -966,6 +971,23 @@ def global_chat(body: GlobalChatBody, request: Request):
     finally:
         conn.close()
     matched = _match_companies(q, comps)
+
+    # 开放对话模式：不强制库内匹配——带公司名也自由聊（同时更新会话绑定），
+    # 不带公司名的公开信息/新闻问题直接开放回答，不再退回"请先选择公司"。
+    if (body.mode or "library") == "open":
+        if matched:
+            result = agent.chat_answer(
+                matched[0]["code"], q, body.session_id, username=username,
+                force_session=True, mode="open", web=body.web)
+            result["type"] = "chat"
+            result["company"] = {"code": matched[0]["code"],
+                                 "name": matched[0]["name_zh"]}
+            return result
+        result = agent.chat_answer("", q, body.session_id, username=username,
+                                   mode="open", web=body.web)
+        result["type"] = "chat"
+        return result
+
     if matched:
         # 同名歧义时取最近处理的一家，前端可展示候选
         target = matched[0]

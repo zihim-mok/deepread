@@ -32,6 +32,19 @@ SYSTEM_PROMPT = (
     "提示可以追问的内容。"
 )
 
+# 开放对话模式：不注入库内数据，回答公开信息/新闻/背景知识
+OPEN_SYSTEM_PROMPT = (
+    "你是 deepread 平台的投研助手，当前为开放对话模式。\n"
+    "规则：\n"
+    "1. 你可以回答证据库之外的公开信息问题（公司动态、行业新闻、政策、背景知识），"
+    "依据你的自身知识或用户消息中附带的联网检索结果。\n"
+    "2. 涉及时效性信息（最近的事件、新闻、经营数据）时，主动说明依据的来源与时间，"
+    "不确定或可能过时就明说，不要把旧信息当成最新动态。\n"
+    "3. 本模式回答不附 [m_] 编号引用；涉及该公司财务细节、承诺兑现等需要原文证据的"
+    "问题时，建议用户切回库内证据模式获得可溯源回答。\n"
+    "4. 用与用户提问相同的语言回答，简洁分点。"
+)
+
 _MAX_HISTORY = 20  # 回放给模型的历史消息条数上限
 _MAX_EXTRACTIONS = 80  # 相关性注入后抽取记录条数上限（全量可能数百条）
 
@@ -317,10 +330,17 @@ def _get_or_create_session(code: str, session_id: int | None,
     mem = get_memory_conn()
     try:
         if session_id is not None:
-            row = mem.execute(
-                "SELECT id FROM sessions WHERE id = ? AND code = ?"
-                " AND (username = ? OR username IS NULL)",
-                (session_id, code, username or "")).fetchone()
+            # code 为空（开放对话未匹配公司）时只校验会话归属，不强制公司一致
+            if code:
+                row = mem.execute(
+                    "SELECT id FROM sessions WHERE id = ? AND code = ?"
+                    " AND (username = ? OR username IS NULL)",
+                    (session_id, code, username or "")).fetchone()
+            else:
+                row = mem.execute(
+                    "SELECT id FROM sessions WHERE id = ?"
+                    " AND (username = ? OR username IS NULL)",
+                    (session_id, username or "")).fetchone()
             if row:
                 return row["id"]
         cur = mem.execute(
@@ -375,17 +395,21 @@ def _session_messages(session_id: int) -> list[dict]:
 
 def chat_answer(code: str, question: str, session_id: int | None = None,
                 username: str | None = None, doc_id: str | None = None,
-                force_session: bool = False) -> dict:
+                force_session: bool = False,
+                mode: str = "library", web: bool = False) -> dict:
     """公司级问答（V2.2：用户会话 + 可选单文档范围 + 结构化引用持久化）。
 
     force_session=True（全局助手）：忽略 code 变化复用用户的会话，
     把会话 code 更新到本轮匹配到的公司。
+    mode="open"：开放对话模式——不注入库内数据，自由回答公开信息问题
+    （可选联网检索），回答不带 m_ 引用；库内模式（默认）保持证据守门。
     """
     import sqlite3
 
     from app.db.connection import MEMORY_DB
     from app.llm import chat as llm_chat, resolve_config
 
+    open_mode = (mode == "open")
     if force_session and session_id is not None and username:
         session_id = _rebind_session(session_id, username, code)
     session_id = _get_or_create_session(code, session_id, username, doc_id)
@@ -403,11 +427,45 @@ def chat_answer(code: str, question: str, session_id: int | None = None,
     finally:
         mem.close()
 
-    context, mats = _gather_context(code, question, doc_id=doc_id)
-    meta: dict = {"mode": "rule", "tokens": 0}
+    meta: dict = {"mode": "open" if open_mode else "rule", "tokens": 0}
     answer = None
     model_used = None
+    citations: list[dict] = []
     cfg = resolve_config(username, "chat")
+
+    if open_mode:
+        # 开放对话：模型自身知识（GLM/千问可联网），不注入结构化数据
+        if not cfg["configured"]:
+            answer = ("开放对话模式需要可用的模型 API（系统默认或个人配置）。\n\n"
+                      "请到 设置 → 模型配置 添加，或切回库内证据模式继续提问。")
+            meta["note"] = "未配置模型 API"
+        else:
+            try:
+                out = llm_chat(
+                    [{"role": "system", "content": OPEN_SYSTEM_PROMPT}] +
+                    [{"role": m["role"], "content": m["content"]}
+                     for m in history[-_MAX_HISTORY:]] +
+                    [{"role": "user", "content": question}],
+                    username=username, task="chat", web_search=web)
+                answer, tokens = out["content"], out["tokens"]
+                model_used = out.get("model")
+                meta = {"mode": "open", "tokens": tokens,
+                        "source": out.get("source"), "model": model_used,
+                        "web": bool(web and out.get("web_search"))}
+                if web and not out.get("web_search"):
+                    meta["note"] = ("当前模型服务商不支持联网检索，"
+                                    "回答基于模型自身知识（有截止时间）")
+            except Exception as exc:  # 失败如实提示，不中断会话
+                meta["note"] = f"llm 调用失败: {str(exc)[:120]}"
+                answer = f"模型调用失败：{str(exc)[:160]}"
+        _save_message(session_id, "assistant", answer or "",
+                      meta.get("tokens", 0), citations=citations,
+                      meta=meta, model=model_used)
+        return {"session_id": session_id, "answer": answer or "",
+                "citations": citations, "meta": meta}
+
+    context, mats = _gather_context(code, question, doc_id=doc_id)
+    meta = {"mode": "rule", "tokens": 0}
     if cfg["configured"]:
         try:
             out = llm_chat(

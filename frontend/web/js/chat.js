@@ -27,6 +27,11 @@ export function mountChat(el, opts = {}) {
     <div class="chips" id="chChips"></div>
     <div class="chat-log" id="chLog"></div>
     <div class="chat-input-row">
+      <select id="chMode" title="回答模式：库内证据=只依据平台材料并可溯源；开放对话=可聊公开信息/新闻（可选联网）" style="max-width:104px;padding:6px 6px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:.78rem">
+        <option value="library">库内证据</option>
+        <option value="open">开放对话</option>
+        <option value="open_web">开放+联网</option>
+      </select>
       <select id="chModel" title="当前模型" style="max-width:190px;padding:6px 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:.78rem"></select>
       <textarea id="chInput" rows="1" placeholder="${esc(t("chatPlaceholder"))}"></textarea>
       <button class="btn teal" id="chSend"><i data-lucide="send-horizontal"></i></button>
@@ -37,6 +42,18 @@ export function mountChat(el, opts = {}) {
   const sendBtn = el.querySelector("#chSend");
   const chips = el.querySelector("#chChips");
   const modelSel = el.querySelector("#chModel");
+  const modeSel = el.querySelector("#chMode");
+
+  // 回答模式（Reader 单文档问答固定库内范围，不给切换）
+  if (opts.docId) modeSel.style.display = "none";
+  modeSel.value = st.mode || "library";
+  modeSel.addEventListener("change", () => { st.mode = modeSel.value; save(); });
+
+  function sendMode() {
+    return modeSel.value === "open_web"
+      ? { mode: "open", web: true }
+      : { mode: modeSel.value, web: false };
+  }
 
   // 模型选择器（BYOK）：系统默认 + 用户自有配置，切换即生效
   async function initModelSelector() {
@@ -103,7 +120,7 @@ export function mountChat(el, opts = {}) {
       `<button class="cite-chip" data-mid="${esc(c.material_id)}" data-doc="${esc(c.doc_id || "")}" data-pages='${esc(JSON.stringify(c.pages || []))}'>
         <i data-lucide="file-text"></i>${i + 1}</button>`).join("");
     const meta = m.meta
-      ? `<span class="tag ${m.meta.mode === "llm" ? "ok" : ""}">${m.meta.mode === "llm" ? "LLM" : "Rule"}</span>
+      ? `<span class="tag ${m.meta.mode === "llm" ? "ok" : m.meta.mode === "open" ? "warn" : ""}">${m.meta.mode === "llm" ? "LLM" : m.meta.mode === "open" ? (m.meta.web ? "开放·联网" : "开放") : "Rule"}</span>
          ${m.meta.tokens ? `<span class="mono" style="font-size:.72rem;color:var(--text-3)">${m.meta.tokens} tok</span>` : ""}
          ${m.meta.note ? `<span style="font-size:.72rem;color:var(--warn)">${esc(m.meta.note)}</span>` : ""}`
       : "";
@@ -180,15 +197,18 @@ export function mountChat(el, opts = {}) {
     paint();
     try {
       let data;
+      const mw = sendMode();
       if (opts.code) {
         data = await api.post(`/api/company/${opts.code}/chat`, {
           question: q, session_id: st.sessionId,
           doc_id: opts.docId || null,
+          mode: opts.docId ? "library" : mw.mode, web: mw.web,
         });
       } else {
         // V2.2：全局助手带 session_id 实现连续对话
         data = await api.post("/api/chat/global", {
           question: q, session_id: st.sessionId,
+          mode: mw.mode, web: mw.web,
         });
       }
       st.messages.pop();
@@ -207,10 +227,13 @@ export function mountChat(el, opts = {}) {
       } else {
         const hasNum = /\d/.test(data.answer || "");
         const citations = data.citations || data.sources || [];
+        const openMode = data.meta?.mode === "open";
         st.messages.push({
           role: "assistant", content: data.answer || "", meta: data.meta || {},
           citations,
-          company: data.company, unsourced: hasNum && !citations.length,
+          company: data.company,
+          // 开放模式无库内引用是常态，不标"未溯源"警示
+          unsourced: hasNum && !citations.length && !openMode,
         });
         if (data.session_id) { st.sessionId = data.session_id; }
         if (data.ambiguous && data.ambiguous.length) {

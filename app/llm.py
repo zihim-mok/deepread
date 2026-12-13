@@ -336,21 +336,35 @@ def record_usage(username: str, profile_id: int | None, task: str,
 # ---- 实际调用 ----------------------------------------------------------------
 
 def chat(messages: list[dict], temperature: float = 0.2,
-         username: str | None = None, task: str = "chat") -> dict:
-    """统一对话入口。返回 {content, tokens, source, model}。
+         username: str | None = None, task: str = "chat",
+         web_search: bool = False) -> dict:
+    """统一对话入口。返回 {content, tokens, source, model, web_search}。
 
+    web_search=True 时按服务商能力附加联网检索参数：
+    - 智谱 GLM：tools=[{type: web_search}]（服务端搜索，结果注入上下文）
+    - 通义千问：enable_search=True（DashScope 兼容模式）
+    其余服务商（DeepSeek/硅基流动/OpenAI 兼容等）不支持原生联网，返回
+    web_search=False 由调用方如实提示，不假装搜过。
     未配置时抛 RuntimeError；HTTP 错误转可读信息但不回显 key。
     """
     cfg = resolve_config(username, task)
     if not cfg["configured"]:
         raise RuntimeError("未配置模型 API（系统与个人配置均无可用 Key）")
+    payload = {"model": cfg["model"], "messages": messages,
+               "temperature": temperature}
+    web_applied = False
+    if web_search:
+        provider = cfg.get("provider")
+        if provider == "glm":
+            payload["tools"] = [{"type": "web_search",
+                                 "web_search": {"enable": True, "search_result": True}}]
+            web_applied = True
+        elif provider == "qwen":
+            payload["enable_search"] = True
+            web_applied = True
     req = urllib.request.Request(
         cfg["base_url"].rstrip("/") + "/chat/completions",
-        data=json.dumps({
-            "model": cfg["model"],
-            "messages": messages,
-            "temperature": temperature,
-        }).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {cfg['api_key']}",
@@ -373,7 +387,8 @@ def chat(messages: list[dict], temperature: float = 0.2,
     record_usage(username, cfg.get("profile_id"), task, tokens)
     return {"content": data["choices"][0]["message"]["content"],
             "tokens": tokens, "source": cfg["source"],
-            "model": cfg["model"], "profile_id": cfg.get("profile_id")}
+            "model": cfg["model"], "profile_id": cfg.get("profile_id"),
+            "web_search": web_applied}
 
 
 def test_connection(cfg: dict) -> dict:

@@ -352,6 +352,10 @@ export async function renderSettings(view, ctx) {
     <div class="card" style="margin-bottom:14px"><div class="card-h">
       <h3><i data-lucide="key-round"></i> 模型与 API（BYOK）</h3>
       <div class="spacer"><button class="btn teal sm" id="setLlmAdd"><i data-lucide="plus"></i> 添加配置</button></div></div>
+      <div style="padding:8px 18px;font-size:.76rem;color:var(--text-3)">
+        提示：开放对话模式下，智谱 GLM 与通义千问配置支持联网检索（可问最近新闻/公开动态）；
+        DeepSeek 等其他服务商仅基于模型自身知识回答。
+      </div>
       <div id="setLlmList" class="card-b"><div class="skeleton" style="height:60px"></div></div>
       <div id="setLlmAssign" class="card-b" style="border-top:1px solid var(--border);padding-top:12px"></div></div>
     <div class="card" style="margin-bottom:14px"><div class="card-h"><h3><i data-lucide="database"></i> 数据管理</h3></div>
