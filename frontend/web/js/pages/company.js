@@ -636,9 +636,11 @@ function matRow(m) {
 
 // ---- Tab: AI 深度研究 ----
 async function paintChat(body, code, st, ctx) {
-  body.innerHTML = `<div class="card" style="height:100%"><div class="card-h">
+  // 对话容器固定高度：消息区内部滚动，输入框始终钉在底部（不被新消息推下去）
+  body.innerHTML = `<div class="card"><div class="card-h">
       <h3>${esc(t("tabChat"))}</h3><span class="sub">${esc(t("chatAskWho"))} ${esc(store.currentCompany?.name_zh || code)}</span></div>
-    <div class="card-b"><div id="coChatMount"></div></div></div>`;
+    <div class="card-b" style="height:calc(100vh - var(--topbar-h) - 170px);min-height:380px;padding-bottom:12px">
+      <div id="coChatMount" style="height:100%;display:flex;flex-direction:column;min-height:0"></div></div></div>`;
   st.chatState ||= { sessionId: null, messages: [] };
   const mount = body.querySelector("#coChatMount");
   st.chat = mountChat(mount, {

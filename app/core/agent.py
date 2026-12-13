@@ -26,7 +26,10 @@ SYSTEM_PROMPT = (
     "2. 数据里没有的信息直接说「数据里没有」，不要推测。\n"
     "3. 如果给定的证据不足以回答问题，明确回答「库内材料不足以回答这个问题」，"
     "并说明缺什么。\n"
-    "4. 涉及具体数值时必须与数据一致。用与用户提问相同的语言回答，简洁分点。"
+    "4. 涉及具体数值时必须与数据一致。用与用户提问相同的语言回答，简洁分点。\n"
+    "5. 如果用户只发来公司名称/代码而没有具体问题：不要罗列材料清单，用一两句话"
+    "确认已切换到该公司，再挑 2~3 个最有信息量的方向（如承诺概况、业绩要点）"
+    "提示可以追问的内容。"
 )
 
 _MAX_HISTORY = 20  # 回放给模型的历史消息条数上限
@@ -344,6 +347,17 @@ def _rebind_session(session_id: int, username: str, code: str) -> int | None:
                     (code, datetime.datetime.now().isoformat(), session_id))
         mem.commit()
         return session_id
+    finally:
+        mem.close()
+
+
+def get_session_company(username: str, session_id: int) -> str | None:
+    """全局助手连续追问：会话里最近一次绑定的公司代码（归属校验）。"""
+    mem = get_memory_conn()
+    try:
+        row = mem.execute("SELECT code FROM sessions WHERE id = ? AND username = ?",
+                          (session_id, username)).fetchone()
+        return row["code"] if row and row["code"] else None
     finally:
         mem.close()
 

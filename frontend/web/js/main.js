@@ -61,19 +61,47 @@ async function boot() {
 
 onUnauthorized(() => showLogin());
 
+// 登录 / 注册双模式（注册成功后直接进入工作台）
+let regMode = false;
+const loginErrEl = document.getElementById("loginErr");
+
+function setRegMode(on) {
+  regMode = on;
+  document.getElementById("loginPass2").hidden = !on;
+  document.getElementById("loginSubmitBtn").textContent = on ? "注 册" : "登 录";
+  document.getElementById("regToggle").textContent =
+    on ? "已有账号？返回登录" : "没有账号？注册新账号";
+  loginErrEl.textContent = "";
+}
+document.getElementById("regToggle").addEventListener("click", (e) => {
+  e.preventDefault();
+  setRegMode(!regMode);
+});
+// Landing 页的"注册"入口带 ?mode=register 直接进注册模式
+if (new URLSearchParams(location.search).get("mode") === "register") setRegMode(true);
+
 document.getElementById("loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const err = document.getElementById("loginErr");
-  err.textContent = "";
+  loginErrEl.textContent = "";
+  const user = document.getElementById("loginUser").value.trim();
+  const pass = document.getElementById("loginPass").value;
   try {
-    await login(document.getElementById("loginUser").value.trim(),
-                document.getElementById("loginPass").value);
+    if (regMode) {
+      const pass2 = document.getElementById("loginPass2").value;
+      if (pass !== pass2) {
+        loginErrEl.textContent = "两次输入的密码不一致";
+        return;
+      }
+      await api.post("/api/auth/register", { user, pass });
+      toast("注册成功，已自动登录");
+    }
+    await login(user, pass);
     showApp();
     // V2.2：登录失效前的页面（如阅读器具体文档+页码）恢复
     const ret = sessionStorage.getItem("dr_reader_return");
     if (ret) { sessionStorage.removeItem("dr_reader_return"); location.href = ret; return; }
   } catch (ex) {
-    err.textContent = ex.message === "too many attempts" ? t("loginErr") : t("loginErr");
+    loginErrEl.textContent = ex.message || t("loginErr");
   }
 });
 

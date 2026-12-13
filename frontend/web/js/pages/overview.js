@@ -178,7 +178,7 @@ async function loadPromiseDist() {
     drawChart(box, {
       ...donutOption(),
       series: [{
-        type: "pie", radius: ["52%", "74%"], center: ["50%", "52%"],
+        type: "pie", radius: ["44%", "64%"], center: ["50%", "44%"],
         label: { show: false },
         data: [
           { value: Math.max(0, ful), name: "已兑现", itemStyle: { color: chartColors().teal } },

@@ -146,8 +146,8 @@ export async function renderAssistant(view, ctx) {
   ctx.setCrumb([{ label: t("nav_assistant"), hash: "#/assistant" }]);
   view.innerHTML = `
     <div class="dash-hero"><h1>${esc(t("nav_assistant"))}</h1><span class="sub">${esc(t("chatIntro"))}</span></div>
-    <div class="grid cols-2" style="grid-template-columns:260px 1fr;min-height:calc(100vh - 170px)">
-      <div class="card" id="glSessions" style="display:flex;flex-direction:column;min-height:0">
+    <div class="grid cols-2" style="grid-template-columns:260px 1fr;height:calc(100vh - 170px);min-height:430px">
+      <div class="card" id="glSessions" style="display:flex;flex-direction:column;min-height:0;overflow:hidden">
         <div class="card-h" style="border-bottom:1px solid var(--border)">
           <button class="btn teal sm" id="glNew" style="width:100%"><i data-lucide="plus"></i> 新建对话</button>
         </div>
@@ -156,7 +156,7 @@ export async function renderAssistant(view, ctx) {
         </div>
         <div id="glSessList" style="flex:1;overflow-y:auto;min-height:0;padding:4px 0"></div>
       </div>
-      <div class="card"><div class="card-b" style="height:100%;display:flex;flex-direction:column;min-height:0">
+      <div class="card" style="overflow:hidden"><div class="card-b" style="height:100%;display:flex;flex-direction:column;min-height:0">
         <div id="glChatMount" style="flex:1;display:flex;flex-direction:column;min-height:0"></div>
       </div></div>
     </div>`;

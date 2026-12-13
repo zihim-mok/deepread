@@ -20,8 +20,12 @@
     <div class="sub" data-i18n="loginSub">证据驱动的 A 股投研工作台</div>
     <input id="loginUser" autocomplete="username" placeholder="账号">
     <input id="loginPass" type="password" autocomplete="current-password" placeholder="密码">
-    <button class="btn" type="submit" data-i18n="loginBtn">登 录</button>
+    <input id="loginPass2" type="password" autocomplete="new-password" placeholder="确认密码（注册）" hidden>
+    <button class="btn" type="submit" id="loginSubmitBtn" data-i18n="loginBtn">登 录</button>
     <div class="err" id="loginErr"></div>
+    <div style="text-align:center;font-size:.8rem">
+      <a href="#" id="regToggle">没有账号？注册新账号</a>
+    </div>
   </form>
 </div>
 

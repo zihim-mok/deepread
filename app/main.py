@@ -130,6 +130,23 @@ def api_login(body: dict, request: Request, response: Response):
             "role": auth.get_user(user)["role"] if auth.get_user(user) else "user"}
 
 
+@app.post("/api/auth/register")
+def api_register(body: dict, request: Request, response: Response):
+    """开放注册：校验通过即建号并直接登录（返回与 login 相同的会话 Cookie），
+    注册完无需再手动登录一次。"""
+    user = str(body.get("user") or body.get("username") or "").strip()
+    password = str(body.get("pass") or body.get("password") or "")
+    err = auth.register_user(user, password)
+    if err:
+        raise HTTPException(422, err)
+    token = auth.issue_token(user)
+    response.set_cookie(
+        "deepread_token", token, max_age=14 * 86400,
+        httponly=True, samesite="lax", secure=auth.cookie_secure(request),
+        path="/")
+    return {"ok": True, "token": token, "user": user, "role": "user"}
+
+
 @app.post("/api/auth/logout")
 def api_logout(request: Request, response: Response):
     """退出登录：吊销服务端会话 + 清除 Cookie（客户端 localStorage 由前端清）。"""
@@ -933,7 +950,9 @@ def _match_companies(q: str, comps: list[dict]) -> list[dict]:
 @app.post("/api/chat/global")
 def global_chat(body: GlobalChatBody, request: Request):
     """主页全局对话入口：问题里带了已覆盖公司 → 直接交给该公司 Agent 回答；
-    看起来像股票名/代码 → 返回 research 指令让前端走研究流程；否则如实说找不到。
+    看起来像股票名/代码 → 返回 research 指令让前端走研究流程；
+    本轮没提公司但会话里已绑定公司（连续追问）→ 沿用会话公司；
+    否则如实说找不到。
     V2.2：接收 session_id 实现真正的连续对话（跨公司复用用户会话）。"""
     q = body.question.strip()
     if not q:
@@ -966,6 +985,18 @@ def global_chat(body: GlobalChatBody, request: Request):
     if resolved:
         return {"type": "research", "query": resolved[0],
                 "company": {"code": resolved[0], "name": resolved[1]}}
+    # 连续追问：本轮问题没带公司名/代码，但会话里最近绑定过已覆盖公司
+    # → 沿用那家公司回答（如先发"002594"再问"分析Q3业绩"）。
+    if body.session_id and username:
+        last_code = agent.get_session_company(username, body.session_id)
+        if last_code and any(c["code"] == last_code for c in comps):
+            result = agent.chat_answer(last_code, q, body.session_id,
+                                       username=username, force_session=True)
+            result["type"] = "chat"
+            target = next(c for c in comps if c["code"] == last_code)
+            result["company"] = {"code": last_code, "name": target["name_zh"]}
+            result["continued"] = True
+            return result
     return {"type": "none",
             "companies": [{"code": c["code"], "name": c["name_zh"]} for c in comps[:6]]}
 

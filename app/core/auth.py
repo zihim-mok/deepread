@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -29,7 +30,7 @@ DEMO_USER = os.environ.get("AUTH_USER", "demo")
 DEMO_PASS = os.environ.get("AUTH_PASS", "deepread2026")
 ADMIN_USER = os.environ.get("ADMIN_USER", "")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
-ALLOW_REGISTER = os.environ.get("ALLOW_REGISTER", "0") == "1"
+ALLOW_REGISTER = os.environ.get("ALLOW_REGISTER", "1") == "1"  # 默认开放注册
 
 # (user, ip) -> [失败时间戳]
 _login_fails: dict[tuple[str, str], list[float]] = {}
@@ -100,11 +101,14 @@ def seed_users() -> None:
 
 
 def register_user(username: str, password: str, role: str = "user") -> str | None:
-    """开放注册（管理员可关）。返回错误信息或 None。"""
+    """开放注册（ALLOW_REGISTER=0 可关）。返回错误信息或 None。"""
     if not ALLOW_REGISTER:
         return "当前未开放注册"
-    if not username or len(username) < 2 or len(password) < 6:
-        return "用户名≥2字符，密码≥6位"
+    username = (username or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_\u4e00-\u9fff-]{2,32}", username):
+        return "用户名限 2-32 位：字母/数字/中文/下划线/连字符"
+    if len(password) < 6 or len(password) > 72:
+        return "密码长度需在 6-72 位之间"
     conn = _mem_db()
     try:
         if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
@@ -236,7 +240,7 @@ def _quota_task_for(path: str) -> str | None:
     return None
 
 # 认证豁免（页面门禁由路由层负责；这里只管 /api/*）
-PUBLIC_API_PATHS = ("/api/auth/login", "/api/auth/check")
+PUBLIC_API_PATHS = ("/api/auth/login", "/api/auth/register", "/api/auth/check")
 
 
 def cookie_secure(request: Request) -> bool:
