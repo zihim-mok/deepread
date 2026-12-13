@@ -246,13 +246,21 @@ def cookie_secure(request: Request) -> bool:
 
 
 def extract_token(request: Request) -> str | None:
-    """从候选位置收集 token（网关覆盖 Authorization 头的兼容方案）。"""
+    """从候选位置收集 token。
+
+    优先级：Cookie > Authorization > X-Auth-Token。
+    Cookie 优先是公网网关兼容的关键——部分网关会给所有上游请求注入/改写
+    自己的 Authorization 头（如 sit_* 会话），若 Bearer 优先则真实 token
+    永远被覆盖；浏览器登录后 Cookie（deepread_token）不会被网关动。
+    """
     candidates = []
+    own_cookie = request.cookies.get("deepread_token", "")
+    if own_cookie:
+        candidates.append(own_cookie)
     own = request.headers.get("Authorization", "")
     if own.startswith("Bearer "):
         candidates.append(own[7:])
     candidates.append(request.headers.get("X-Auth-Token", ""))
-    candidates.append(request.cookies.get("deepread_token", ""))
     for t in candidates:
         if t:
             return t
